@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}پشتیبان{% endblock %}
+{% block body %}
+<h1>پشتیبان و بازیابی</h1>
+<p>فایل فشرده پایگاه داده و نشست تلگرام را دارد. نمایه کرومیوم واتساپ به‌خاطر حجم داخلش نیست؛ پوشه <span class="mono">data/wa-profile</span> را جدا کپی کنید اگر نمی‌خواهید دوباره QR بزنید.</p>
+<form method="post" action="/backup">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit">ساخت و دریافت پشتیبان</button>
+</form>
+<section class="card">
+  <h2>بازیابی</h2>
+  <p class="warn-text">بازیابی پایگاه فعلی را جایگزین می‌کند. موتور یک لحظه می‌ایستد و دوباره بالا می‌آید.</p>
+  <form method="post" action="/restore" enctype="multipart/form-data">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="file" name="archive" accept=".zip" required>
+    <button type="submit">بازیابی</button>
+  </form>
+</section>
+{% if files %}
+<ul>
+  {% for path in files %}
+  <li class="mono">{{ path.name }}</li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}داشبورد{% endblock %}
+{% block body %}
+<h1>داشبورد</h1>
+<section class="grid" id="live-status">
+  <article class="card">
+    <h2>تلگرام</h2>
+    <p id="st-tg">{{ labels.telegram.get(status.telegram, status.telegram) }}</p>
+    <p class="muted">{{ status.telegram_detail }}</p>
+    {% if status.telegram_phone %}<p>حساب: {{ status.telegram_phone }}</p>{% endif %}
+    <p class="muted">IPv6 تلگرام: {% if status.telegram_ipv6 %}روشن{% else %}خاموش (IPv4){% endif %}</p>
+  </article>
+  <article class="card">
+    <h2>واتساپ</h2>
+    <p id="st-wa">{{ labels.whatsapp.get(status.whatsapp, status.whatsapp) }}</p>
+    <p class="muted">{{ status.whatsapp_detail }}</p>
+    <p class="muted"><a href="/settings">تنظیمات و اتصال</a> برای اجرای دوباره مرورگر</p>
+  </article>
+  <article class="card">
+    <h2>صف</h2>
+    <p id="st-queue">{{ status.queue }}</p>
+  </article>
+  <article class="card">
+    <h2>حافظه</h2>
+    <p id="st-rss">پنل {{ status.rss_python_mb }} مگابایت · مرورگر {{ status.rss_browser_mb }} · جمع {{ status.rss_total_mb }}</p>
+  </article>
+</section>
+<section class="card" id="wa-qr-card"{% if status.whatsapp != 'qr' %} hidden{% endif %}>
+  <h2>کد QR واتساپ</h2>
+  <p id="wa-hint">وضعیت: {{ labels.whatsapp.get(status.whatsapp, status.whatsapp) }} {{ status.whatsapp_detail }}</p>
+  <img id="wa-qr" alt="کد QR واتساپ" src="/whatsapp/qr.png"{% if status.whatsapp != 'qr' %} hidden{% endif %}>
+  <p class="muted">این کد را با واتساپ گوشی اسکن کنید. تصویر هر چند ثانیه تازه می‌شود.</p>
+</section>
+{% if not routes %}
+<p class="empty">هنوز مسیری ساخته نشده. از بخش مسیرها یک مسیر تلگرام به واتساپ، یا واتساپ به واتساپ بسازید.</p>
+{% endif %}
+{% if partials %}
+<section class="card warn">
+  <h2>بک‌فیل ناقص</h2>
+  {% for route in partials %}
+  <p>{{ route.name }}: {{ route.backfill_note }}</p>
+  {% endfor %}
+</section>
+{% endif %}
+<section class="card">
+  <h2>آخرین خطاهای ارسال</h2>
+  {% if errors %}
+  <ul class="plain">
+    {% for row in errors %}
+    <li>{{ row.source_message_id }} — {{ row.error }}</li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">خطای ارسالی ثبت نشده است.</p>
+  {% endif %}
+</section>
+{% endblock %}

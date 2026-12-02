@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ورود به پنل</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="login-body">
+  <form class="card login-card" method="post" action="/login">
+    <h1>ورود به پنل کپی کانال</h1>
+    <p>این پنل پست کانال تلگرام یا کانال واتساپی که دنبال می‌کنید را به کانال واتساپ خودتان می‌فرستد.</p>
+    {% if flash %}<p class="flash">{{ flash }}</p>{% endif %}
+    <label>رمز پنل
+      <input type="password" name="password" autocomplete="current-password" required autofocus>
+    </label>
+    <button type="submit">ورود</button>
+  </form>
+</body>
+</html>

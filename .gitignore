@@ -1,0 +1,21 @@
+# runtime / secrets — never commit
+.venv/
+.playwright/
+ms-playwright/
+data/
+.env
+*.env
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.session
+*.session-journal
+wa-profile/
+*.db
+*.db-wal
+*.db-shm
+backups/
+.revision
+*.zip
+*.tar.gz
+.DS_Store

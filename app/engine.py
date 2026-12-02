@@ -1,0 +1,649 @@
+"""Background workers: live ingest, backfill, one rate-limited sender, browser recycle.
+
+Delivery is at-least-once. A crash after WhatsApp accepts a post but before the
+commit can send a duplicate later. A missing confirmation is an error, not a success.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import time
+from pathlib import Path
+
+from app.config import effective_settings
+from app.db import Repository
+from app.domain import (
+    PRIORITY_BACKFILL,
+    PRIORITY_LIVE,
+    SUPPORTED_KINDS,
+    WA_FILE_TYPES,
+    NormalizedPost,
+    Part,
+    backfill_note,
+    clean_copied_text,
+    is_new_telegram,
+    is_new_whatsapp,
+    safe_filename,
+    sort_oldest,
+    source_usernames_for_cleanup,
+)
+from app.media_server import MediaServer, MediaStore
+from app.rss import rss_report
+from app.telegram_link import ProtectedContent, RetryLater, TelegramLink
+from app.whatsapp.sidecar import SidecarWhatsApp
+from app.whatsapp.wajs import WaJsAdapter
+
+log = logging.getLogger("copier.engine")
+
+WA_KIND = {
+    "chat": "text",
+    "image": "image",
+    "video": "video",
+    "audio": "audio",
+    "ptt": "voice",
+    "sticker": "sticker",
+    "gif": "gif",
+    "document": "document",
+    "vcard": "contact",
+    "location": "location",
+    "poll_creation": "poll",
+}
+
+
+class Engine:
+    def __init__(self, repo: Repository, data_dir: Path, root: Path, *, headless: bool, no_sandbox: bool) -> None:
+        self.repo = repo
+        self.data_dir = data_dir
+        self.root = root
+        self.headless = headless
+        self.no_sandbox = no_sandbox
+        self.tg = TelegramLink(data_dir / "telegram.session")
+        self.tg.on_post = self._on_live_post
+        self.wa = None
+        self.media = MediaStore(data_dir / "media")
+        self.media_server = MediaServer(self.media)
+        self._stop = asyncio.Event()
+        self._tasks: list[asyncio.Task] = []
+        self._buffer: list[NormalizedPost] = []
+        self._next_send_at = 0.0
+        self._download = asyncio.Semaphore(1)
+        self._backfill_active: int | None = None
+        self.started_at = time.time()
+
+    def settings(self) -> dict:
+        return effective_settings(self.repo.all_settings())
+
+    def limit_bytes(self) -> int:
+        return int(float(self.settings()["media_size_limit_mb"]) * 1024 * 1024)
+
+    async def start(self) -> None:
+        self.media_server.start()
+        recovered = self.repo.reset_sending()
+        if recovered:
+            self.repo.health("warning", "queue", f"{recovered} ارسال ناتمام بعد از ری‌استارت به صف برگشت")
+        await self.reload_telegram()
+        self._tasks = [
+            asyncio.create_task(self._sender(), name="sender"),
+            asyncio.create_task(self._poller(), name="poller"),
+            asyncio.create_task(self._backfill(), name="backfill"),
+            asyncio.create_task(self._maintainer(), name="maintainer"),
+            asyncio.create_task(self._boot_whatsapp(), name="wa-boot"),
+        ]
+        self.repo.health("info", "engine", "موتور کپی شروع شد")
+
+    async def _boot_whatsapp(self) -> None:
+        try:
+            await self._ensure_whatsapp(auto=True)
+        except Exception as exc:
+            self.repo.health("error", "whatsapp", f"شروع مرورگر ناموفق: {exc}")
+
+    async def stop(self) -> None:
+        self._stop.set()
+        for task in self._tasks:
+            task.cancel()
+        for task in self._tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        if self.wa is not None:
+            await self.wa.stop()
+        await self.tg.close()
+        self.media_server.stop()
+        self.repo.health("info", "engine", "موتور کپی متوقف شد")
+
+    async def reload_telegram(self) -> None:
+        stored = self.repo.all_settings()
+        settings = effective_settings(stored)
+        api_id = stored.get("telegram_api_id")
+        api_hash = stored.get("telegram_api_hash")
+        try:
+            api_id_int = int(api_id) if api_id else None
+        except ValueError:
+            api_id_int = None
+        await self.tg.open(
+            api_id_int,
+            api_hash,
+            use_ipv6=bool(settings.get("telegram_use_ipv6")),
+            proxy_url=str(settings.get("telegram_proxy") or ""),
+        )
+        self.repo.health("info", "telegram", f"وضعیت تلگرام: {self.tg.state}")
+
+    async def _ensure_whatsapp(self, auto: bool) -> None:
+        settings = self.settings()
+        backend = str(settings.get("whatsapp_backend") or "wajs")
+        if self.wa is not None and getattr(self.wa, "name", "") != backend:
+            await self.wa.stop()
+            self.wa = None
+        if self.wa is None:
+            if backend == "sidecar":
+                self.wa = SidecarWhatsApp(str(settings.get("sidecar_url") or "http://127.0.0.1:3100"))
+            else:
+                self.wa = WaJsAdapter(
+                    self.data_dir / "wa-profile",
+                    self.root / "third_party" / "wppconnect-wa.js",
+                    self.root / "app" / "whatsapp" / "bridge.js",
+                    headless=self.headless,
+                    no_sandbox=self.no_sandbox,
+                    proxy_url=str(settings.get("whatsapp_proxy") or ""),
+                )
+        if auto and backend == "wajs" and not self.wa.profile_likely():
+            self.wa.state = "stopped"
+            self.repo.health("info", "whatsapp", "مرورگر منتظر دکمه اتصال و QR است")
+            return
+        await self.wa.start()
+        self.repo.health("info", "whatsapp", f"وضعیت واتساپ: {self.wa.state} {self.wa.detail}".strip())
+
+    async def whatsapp_start(self) -> None:
+        if self.wa is not None:
+            await self.wa.stop()
+            self.wa = None
+        await self._ensure_whatsapp(auto=False)
+
+    async def whatsapp_restart(self) -> None:
+        if self.wa is None:
+            await self.whatsapp_start()
+            return
+        await self.wa.restart()
+
+    async def discover(self) -> dict:
+        added = 0
+        errors = []
+        if self.tg.state == "connected":
+            try:
+                for item in await self.tg.list_channels():
+                    self.repo.upsert_channel(item)
+                    added += 1
+            except Exception as exc:
+                errors.append(f"telegram: {exc}")
+                self.repo.health("error", "discover", f"تلگرام: {exc}")
+        else:
+            errors.append("تلگرام متصل نیست")
+        if self.wa is not None and self.wa.state == "connected":
+            try:
+                result = await self.wa.list_channels()
+                if not result.get("ok"):
+                    errors.append(result.get("error") or "whatsapp list failed")
+                    self.repo.health("error", "discover", str(result.get("error")))
+                else:
+                    for item in result.get("channels") or []:
+                        membership = str(item.get("membership") or "unknown")
+                        role = "unknown"
+                        lowered = membership.lower()
+                        if "owner" in lowered or "admin" in lowered:
+                            role = "destination"
+                        elif "subscriber" in lowered or "guest" in lowered:
+                            role = "source"
+                        self.repo.upsert_channel(
+                            {
+                                "platform": "whatsapp",
+                                "external_id": item.get("id"),
+                                "title": item.get("title"),
+                                "username": item.get("username"),
+                                "role": role,
+                                "membership": membership,
+                                "can_read": True,
+                                "can_post": bool(item.get("canPost")),
+                            }
+                        )
+                        added += 1
+            except Exception as exc:
+                errors.append(f"whatsapp: {exc}")
+                self.repo.health("error", "discover", f"واتساپ: {exc}")
+        else:
+            errors.append("واتساپ متصل نیست")
+        return {"added": added, "errors": errors}
+
+    async def _on_live_post(self, post: NormalizedPost) -> None:
+        self._accept_live(post)
+
+    def _accept_live(self, post: NormalizedPost) -> None:
+        channel = self.repo.get_channel_by_external(post.platform, post.channel_external_id)
+        if channel is None or not channel.get("cursor_ready"):
+            self._buffer.append(post)
+            if len(self._buffer) > 500:
+                self._buffer = self._buffer[-500:]
+            return
+        if not _is_new(post, channel):
+            return
+        self.repo.ingest(post, priority=PRIORITY_LIVE, limit_bytes=self.limit_bytes(), origin="live")
+
+    def _flush(self, platform: str, external_id: str) -> None:
+        channel = self.repo.get_channel_by_external(platform, external_id)
+        if channel is None or not channel.get("cursor_ready"):
+            return
+        kept = []
+        for post in self._buffer:
+            if post.platform == platform and post.channel_external_id == external_id:
+                channel = self.repo.get_channel_by_external(platform, external_id)
+                if channel and _is_new(post, channel):
+                    self.repo.ingest(post, priority=PRIORITY_LIVE, limit_bytes=self.limit_bytes(), origin="live")
+            else:
+                kept.append(post)
+        self._buffer = kept
+
+    async def _poller(self) -> None:
+        while not self._stop.is_set():
+            interval = int(self.settings()["poll_interval_seconds"])
+            try:
+                self.repo.release_stuck_sending(self.repo.now() - 180)
+                if self.wa is not None and self.wa.state in {"qr", "disconnected", "starting"}:
+                    await self.wa.refresh()
+                await self._sync_sources()
+            except Exception as exc:
+                self.repo.health("error", "poll", f"{type(exc).__name__}: {exc}")
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=interval)
+            except asyncio.TimeoutError:
+                continue
+
+    async def _sync_sources(self) -> None:
+        for channel in self.repo.source_channels_for_routes():
+            try:
+                await self._sync_channel(channel)
+            except RetryLater as exc:
+                self.repo.health("warning", channel["platform"], str(exc))
+            except Exception as exc:
+                self.repo.health("error", channel["platform"], f"{channel['external_id']}: {exc}")
+
+    async def _resolved_telegram_id(self, channel: dict) -> str:
+        info = await self.tg.resolve_entity(channel["external_id"])
+        peer_id = str(info["peer_id"])
+        if peer_id != channel["external_id"] or info.get("username") or info.get("title"):
+            self.repo.remember_channel_external_id(
+                channel["id"],
+                peer_id,
+                username=info.get("username"),
+                title=info.get("title") or None,
+            )
+            channel["external_id"] = peer_id
+            if info.get("username"):
+                channel["username"] = info["username"]
+            if info.get("title"):
+                channel["title"] = info["title"]
+        return peer_id
+
+    async def _resolved_whatsapp_jid(self, channel: dict) -> str:
+        if self.wa is None or self.wa.state != "connected":
+            raise RuntimeError("واتساپ متصل نیست")
+        result = await self.wa.resolve_channel(channel["external_id"])
+        if not result.get("ok") or not result.get("jid"):
+            raise RuntimeError(result.get("error") or "کانال واتساپ در حساب متصل پیدا نشد. ابتدا کانال را در واتساپ باز کنید یا از کشف کانال‌ها استفاده کنید.")
+        jid = str(result["jid"])
+        if jid != channel["external_id"] or result.get("title"):
+            self.repo.remember_channel_external_id(
+                channel["id"],
+                jid,
+                username=result.get("invite") or result.get("username"),
+                title=result.get("title") or None,
+            )
+            channel["external_id"] = jid
+            if result.get("title"):
+                channel["title"] = result["title"]
+        return jid
+
+    async def _sync_channel(self, channel: dict) -> None:
+        platform = channel["platform"]
+        external_id = channel["external_id"]
+        if platform == "telegram":
+            if self.tg.state != "connected":
+                return
+            external_id = await self._resolved_telegram_id(channel)
+            if not channel["cursor_ready"]:
+                latest = await self.tg.latest(external_id)
+                if latest is None:
+                    self.repo.set_cursor_if_empty(channel["id"], "0", 0)
+                else:
+                    self.repo.set_cursor_if_empty(channel["id"], latest["message_id"], latest["timestamp"])
+                self._flush(platform, external_id)
+                return
+            posts = await self.tg.catchup(external_id, int(channel["last_seen_id"] or 0))
+            for post in posts:
+                self._accept_live(post)
+            return
+        if self.wa is None or self.wa.state != "connected":
+            return
+        external_id = await self._resolved_whatsapp_jid(channel)
+        drained = await self.wa.drain()
+        if not drained.get("ok") and drained.get("error"):
+            self.repo.health("warning", "whatsapp", f"صف رویداد: {drained.get('error')}")
+        for item in drained.get("messages") or []:
+            post = whatsapp_post(item)
+            if post and post.channel_external_id == external_id:
+                self._accept_live(post)
+        if not channel["cursor_ready"]:
+            latest = await self.wa.latest(external_id)
+            if not latest.get("ok"):
+                raise RuntimeError(latest.get("error") or "whatsapp history failed")
+            message = latest.get("message")
+            if message is None:
+                self.repo.set_cursor_if_empty(channel["id"], "", 0)
+            else:
+                self.repo.set_cursor_if_empty(channel["id"], str(message.get("id") or ""), float(message.get("timestamp") or 0))
+            self._flush(platform, external_id)
+            return
+        recent = await self.wa.recent(external_id, 40)
+        if not recent.get("ok"):
+            raise RuntimeError(recent.get("error") or "whatsapp history failed")
+        if recent.get("warning"):
+            self.repo.health("warning", "whatsapp", f"{external_id}: {recent['warning']}")
+        posts = [whatsapp_post(item) for item in recent.get("messages") or []]
+        posts = [post for post in posts if post is not None]
+        for post in sort_oldest(posts):
+            if post.channel_external_id != external_id:
+                post = NormalizedPost(
+                    platform="whatsapp",
+                    channel_external_id=external_id,
+                    message_id=post.message_id,
+                    timestamp=post.timestamp,
+                    parts=post.parts,
+                    protected=post.protected,
+                    group_id=post.group_id,
+                )
+            self._accept_live(post)
+
+    async def _backfill(self) -> None:
+        while not self._stop.is_set():
+            route = self.repo.next_backfill_route()
+            if route is None or self._backfill_active == route["id"]:
+                try:
+                    await asyncio.wait_for(self._stop.wait(), timeout=2)
+                except asyncio.TimeoutError:
+                    continue
+                continue
+            self._backfill_active = route["id"]
+            try:
+                await self._run_backfill(route)
+            except Exception as exc:
+                self.repo.finish_backfill(route["id"], "error", None, f"{type(exc).__name__}: {exc}")
+                self.repo.health("error", "backfill", f"مسیر {route['id']}: {exc}")
+            finally:
+                self._backfill_active = None
+
+    async def _run_backfill(self, route: dict) -> None:
+        source = self.repo.get_channel(route["source_channel_id"])
+        if source is None:
+            self.repo.finish_backfill(route["id"], "error", 0, "کانال مبدأ حذف شده است")
+            return
+        ready = (source["platform"] == "telegram" and self.tg.state == "connected") or (
+            source["platform"] == "whatsapp" and self.wa is not None and self.wa.state == "connected"
+        )
+        if not ready:
+            await asyncio.sleep(2)
+            return
+        self.repo.mark_backfill_running(route["id"])
+        requested = int(route["backfill_count"])
+        if source["platform"] == "telegram":
+            await self._resolved_telegram_id(source)
+            posts, reason = await self.tg.fetch_recent(source["external_id"], requested)
+        else:
+            await self._resolved_whatsapp_jid(source)
+            result = await self.wa.recent(source["external_id"], requested)
+            if not result.get("ok"):
+                self.repo.finish_backfill(route["id"], "error", 0, str(result.get("error")))
+                return
+            posts = []
+            for item in result.get("messages") or []:
+                post = whatsapp_post(item)
+                if post:
+                    post.channel_external_id = source["external_id"]
+                    posts.append(post)
+            posts = sort_oldest(posts)[-requested:]
+            reason = "history_window" if len(posts) < requested else None
+        for post in sort_oldest(posts):
+            self.repo.ingest(post, priority=PRIORITY_BACKFILL, limit_bytes=self.limit_bytes(), origin="backfill")
+        fetched = len(posts)
+        note = backfill_note(fetched, requested, source["platform"])
+        if reason == "short_channel" and note is None and fetched < requested:
+            note = backfill_note(fetched, requested, "telegram")
+        status = "partial" if fetched < requested else "done"
+        self.repo.finish_backfill(route["id"], status, fetched, note)
+        self.repo.health("info", "backfill", f"مسیر {route['id']}: {fetched} از {requested}")
+
+    async def _sender(self) -> None:
+        while not self._stop.is_set():
+            job = self.repo.claim_next()
+            if job is None:
+                try:
+                    await asyncio.wait_for(self._stop.wait(), timeout=0.4)
+                except asyncio.TimeoutError:
+                    continue
+                continue
+            wait = self._next_send_at - time.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                outcome = await self._deliver(job)
+            except RetryLater as exc:
+                outcome = {"ok": False, "error": str(exc), "retry_after": exc.seconds}
+            except Exception as exc:
+                outcome = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            if outcome.get("ok") and outcome.get("id"):
+                self.repo.mark_sent(job["id"], str(outcome["id"]))
+            else:
+                settings = self.settings()
+                self.repo.mark_failed(
+                    job["id"],
+                    str(outcome.get("error") or "send_failed"),
+                    permanent=bool(outcome.get("permanent")),
+                    permanent_status=str(outcome.get("status") or "rejected"),
+                    max_retries=int(settings["max_retries"]),
+                    base=float(settings["retry_base_seconds"]),
+                    maximum=float(settings["retry_max_seconds"]),
+                    retry_after=outcome.get("retry_after"),
+                )
+            self._next_send_at = time.time() + float(self.settings()["send_interval_seconds"])
+
+    def _clean_send_payload(self, job: dict, route: dict, payload: dict) -> dict:
+        source = self.repo.get_channel(route["source_channel_id"])
+        names = source_usernames_for_cleanup(source)
+        remove_links = bool(int((route.get("cleanup_enabled") if "cleanup_enabled" in route else 1) or 0))
+        opts = dict(
+            usernames=names,
+            extra_patterns=route.get("cleanup_patterns") or "",
+            signature=route.get("cleanup_replacement") or "",
+            remove_links=remove_links,
+            cut_from=route.get("cleanup_cut_from") or "",
+        )
+        if job.get("kind") == "text":
+            payload["text"] = clean_copied_text(payload.get("text") or "", **opts)
+        else:
+            payload["caption"] = clean_copied_text(payload.get("caption") or "", **opts)
+        return payload
+
+    async def _deliver(self, job: dict) -> dict:
+        if self.wa is None or self.wa.state != "connected":
+            return {"ok": False, "error": "whatsapp_not_connected"}
+        route = self.repo.get_route(job["route_id"])
+        if route is None or route["deleted"]:
+            return {"ok": False, "error": "route_gone", "permanent": True, "status": "cancelled"}
+        dest = self.repo.get_channel(route["dest_channel_id"])
+        if dest is None:
+            return {"ok": False, "error": "destination_missing", "permanent": True, "status": "rejected"}
+        dest_jid = await self._resolved_whatsapp_jid(dest)
+        payload = self._clean_send_payload(job, route, json.loads(job["payload_json"]))
+        kind = job["kind"]
+        if kind == "text":
+            text = payload.get("text") or ""
+            if not text.strip():
+                return {"ok": False, "error": "empty_text", "permanent": True, "status": "rejected"}
+            return await self.wa.send_text(dest_jid, text)
+        if kind not in SUPPORTED_KINDS:
+            return {"ok": False, "error": "unsupported_type", "permanent": True, "status": "unsupported"}
+        path = self.data_dir / "media" / str(job["id"]) / "part.bin"
+        try:
+            async with self._download:
+                await self._materialize(job, payload, path)
+            size = path.stat().st_size
+            if size > self.limit_bytes():
+                return {"ok": False, "error": "media_too_large", "permanent": True, "status": "rejected"}
+            send_payload = {
+                "filename": safe_filename(payload.get("filename")),
+                "mime": payload.get("mime") or "application/octet-stream",
+                "caption": payload.get("caption") or "",
+                "wa_type": WA_FILE_TYPES.get(kind, "image"),
+                "path": str(path),
+            }
+            if getattr(self.wa, "name", "") != "wajs":
+                token = self.media.issue(path)
+                send_payload["url"] = f"http://127.0.0.1:{self.media_server.port}/m/{token}"
+            result = await self.wa.send_file(dest_jid, send_payload)
+            error = str(result.get("error") or "")
+            if (
+                not result.get("ok")
+                and send_payload.get("url")
+                and ("media_fetch" in error or "Failed to fetch" in error)
+                and size <= 8 * 1024 * 1024
+            ):
+                send_payload["data_base64"] = base64.b64encode(path.read_bytes()).decode("ascii")
+                send_payload["url"] = None
+                result = await self.wa.send_file(dest_jid, send_payload)
+            return result
+        except ProtectedContent:
+            return {"ok": False, "error": "protected_noforwards", "permanent": True, "status": "rejected"}
+        finally:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    async def _materialize(self, job: dict, payload: dict, dest: Path) -> None:
+        locator = payload.get("locator") or {}
+        platform = locator.get("platform")
+        if platform == "telegram":
+            await self.tg.download(locator, dest)
+            return
+        if platform == "whatsapp":
+            await self.wa.download(str(locator.get("message_id") or job["source_message_id"]), dest)
+            return
+        raise RuntimeError("unknown media source")
+
+    async def _maintainer(self) -> None:
+        while not self._stop.is_set():
+            try:
+                await self._maybe_restart_browser()
+            except Exception as exc:
+                self.repo.health("error", "browser", str(exc))
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=60)
+            except asyncio.TimeoutError:
+                continue
+
+    async def _maybe_restart_browser(self) -> None:
+        if self.wa is None or getattr(self.wa, "name", "") != "wajs":
+            return
+        if self.wa.state in {"stopped", "starting"}:
+            return
+        if self.repo.has_sending():
+            return
+        settings = self.settings()
+        uptime_min = self.wa.uptime() / 60
+        rss = rss_report()
+        too_long = uptime_min >= float(settings["browser_restart_minutes"])
+        too_heavy = rss["total_kb"] / 1024 >= float(settings["memory_restart_mb"])
+        if not too_long and not too_heavy:
+            return
+        reason = "حافظه" if too_heavy else "زمان بیکاری"
+        self.repo.health("info", "browser", f"ری‌استارت مرورگر به‌خاطر {reason}")
+        await self.wa.restart()
+
+    def status(self) -> dict:
+        rss = rss_report()
+        wa_state = self.wa.state if self.wa is not None else "stopped"
+        wa_detail = self.wa.detail if self.wa is not None else ""
+        return {
+            "telegram": self.tg.state,
+            "telegram_detail": self.tg.detail,
+            "telegram_phone": self.tg.phone_masked,
+            "telegram_ipv6": bool(self.settings().get("telegram_use_ipv6")),
+            "whatsapp": wa_state,
+            "whatsapp_detail": wa_detail,
+            "whatsapp_backend": getattr(self.wa, "name", self.settings().get("whatsapp_backend")),
+            "queue": self.repo.queue_counts(),
+            "rss_python_mb": round(rss["python_kb"] / 1024, 1),
+            "rss_browser_mb": round(rss["browser_kb"] / 1024, 1),
+            "rss_total_mb": round(rss["total_kb"] / 1024, 1),
+            "uptime_seconds": int(time.time() - self.started_at),
+        }
+
+
+def _is_new(post: NormalizedPost, channel: dict) -> bool:
+    if post.platform == "telegram":
+        return is_new_telegram(post.message_id, channel.get("last_seen_id"), bool(channel.get("cursor_ready")))
+    seen = set()
+    try:
+        import json as _json
+
+        seen = {str(item) for item in _json.loads(channel.get("seen_ids_json") or "[]")}
+    except json.JSONDecodeError:
+        seen = set()
+    return is_new_whatsapp(
+        post.message_id,
+        float(post.timestamp or 0),
+        cursor_id=channel.get("last_seen_id"),
+        cursor_ts=channel.get("last_seen_ts"),
+        seen_ids=seen,
+        cursor_ready=bool(channel.get("cursor_ready")),
+    )
+
+
+def whatsapp_post(item: dict | None) -> NormalizedPost | None:
+    if not item or not item.get("id"):
+        return None
+    kind = WA_KIND.get(str(item.get("type") or "chat"), "other")
+    text = item.get("body") or ""
+    caption = item.get("caption") or ""
+    remote = str(item.get("remote") or "")
+    if "@newsletter" in str(item.get("id")) and not remote:
+        remote = str(item.get("id")).split("_")[-1] if False else remote
+    locator = {
+        "platform": "whatsapp",
+        "channel_id": remote,
+        "message_id": str(item["id"]),
+        "part_index": 0,
+    }
+    if kind == "text":
+        if not text:
+            return None
+        part = Part(index=0, kind="text", text=text, locator=locator)
+    else:
+        part = Part(
+            index=0,
+            kind=kind,
+            caption=caption or text or None,
+            mime=item.get("mimetype") or None,
+            filename=item.get("filename") or None,
+            size=item.get("size") if isinstance(item.get("size"), int) else None,
+            locator=locator,
+        )
+    channel_id = remote if remote.endswith("@newsletter") else remote
+    return NormalizedPost(
+        platform="whatsapp",
+        channel_external_id=channel_id or str(item["id"]),
+        message_id=str(item["id"]),
+        timestamp=float(item.get("timestamp") or 0),
+        parts=[part],
+    )

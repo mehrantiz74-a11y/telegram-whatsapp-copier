@@ -1,0 +1,33 @@
+# Template: install.sh fills the @PLACEHOLDERS@ and writes the real unit.
+[Unit]
+Description=Channel copier (Telegram and WhatsApp)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@RUN_USER@
+Group=@RUN_USER@
+WorkingDirectory=@APP_DIR@
+EnvironmentFile=@ENV_FILE@
+Environment=COPIER_ENV=@ENV_FILE@
+ExecStart=@APP_DIR@/.venv/bin/python -m app
+Restart=always
+RestartSec=5
+TimeoutStopSec=90
+KillSignal=SIGTERM
+# 2 GB VPS: leave room for the OS, allow a bounded swap spike, restart cleanly on OOM.
+MemoryHigh=@MEM_HIGH@
+MemoryMax=@MEM_MAX@
+MemorySwapMax=@SWAP_MAX@
+OOMPolicy=stop
+Nice=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=@DATA_DIR@ @APP_DIR@
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

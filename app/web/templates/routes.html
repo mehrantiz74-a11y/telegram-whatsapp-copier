@@ -1,0 +1,134 @@
+{% extends "base.html" %}
+{% block title %}مسیرها{% endblock %}
+{% block body %}
+<h1>مسیرها</h1>
+<p>هر مسیر مستقل است. اگر یکی خطا بدهد، بقیه در نوبت ارسال مرکزی می‌مانند. پست زنده بر بک‌فیل اولویت دارد.</p>
+<section class="card">
+  <h2>مسیر تازه</h2>
+  {% if not sources or not destinations %}
+  <p class="empty">اول در بخش کانال‌ها مبدأ و یک کانال واتساپ مقصد را مشخص کنید. کانال تلگرام مبدأ است و مقصد همیشه کانال واتساپ شماست.</p>
+  {% else %}
+  <form method="post" action="/routes" class="stack">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>نام<input name="name" required placeholder="مثلاً اخبار صبح"></label>
+    <label>مبدأ
+      <select name="source_id" required>
+        <option value="" disabled selected>مبدأ را انتخاب کنید</option>
+        {% for ch in sources %}
+        <option value="{{ ch.id }}">{{ ch.title or ch.external_id }} ({{ ch.platform }})</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>مقصد واتساپ
+      <select name="dest_id" required>
+        <option value="" disabled selected>مقصد واتساپ را انتخاب کنید</option>
+        {% for ch in destinations %}
+        <option value="{{ ch.id }}">{{ ch.title or ch.external_id }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>بک‌فیل
+      <select name="backfill_count">
+        <option value="0">فقط پست‌های جدید</option>
+        <option value="10">۱۰ پست آخر، از قدیم به جدید</option>
+        <option value="20">۲۰ پست آخر، از قدیم به جدید</option>
+      </select>
+    </label>
+    <label class="check"><input type="checkbox" name="enabled" checked> فعال باشد</label>
+    <label class="check"><input type="checkbox" name="cleanup_enabled" checked> حذف همه پیوندها و منشن‌ها</label>
+    <p class="muted">آدرس‌های http و www و t.me و @نام‌کاربری حذف می‌شوند. پیش‌فرض روشن است.</p>
+    <label>متن‌هایی که باید حذف شوند
+      <textarea name="cleanup_patterns" rows="8" placeholder="هر خط یک عبارت، مثلاً اکوگلد مرجع قیمت طلا"></textarea>
+    </label>
+    <p class="muted">تطبیق با نادیده گرفتن تفاوت ی/ي و ک/ك و فاصله و نیم‌فاصله انجام می‌شود. برای عبارت منظم با re: شروع کنید.</p>
+    <label>از این عبارت تا پایان حذف شود
+      <input name="cleanup_cut_from" maxlength="500" placeholder="اختیاری، مثلاً اکوگلد">
+    </label>
+    <label>امضای کانال
+      <textarea name="cleanup_replacement" rows="4" maxlength="2000" placeholder="مثلاً @MyChannel یا پیوند کانال شما"></textarea>
+    </label>
+    <p class="muted">بعد از پاکسازی، با یک خط خالی فاصله در پایان پست اضافه می‌شود. پیوندها و منشن‌های امضا حذف نمی‌شوند. اگر خالی باشد، امضا اضافه نمی‌شود. برای پست فقط‌رسانه، همین متن به‌عنوان توضیح استفاده می‌شود.</p>
+    <div class="cleanup-preview" data-cleanup-preview>
+      <label>نمونه پست برای پیش‌نمایش
+        <textarea name="preview_text" rows="6" placeholder="یک نمونه پست را اینجا بچسبانید"></textarea>
+      </label>
+      <button type="button" data-preview-button>پیش‌نمایش</button>
+      <pre class="preview-output" data-preview-output hidden></pre>
+    </div>
+    <button type="submit">ساخت مسیر</button>
+  </form>
+  {% endif %}
+</section>
+<section class="card">
+  <h2>مسیرهای موجود</h2>
+  {% if not routes %}<p class="muted">موردی نیست.</p>{% endif %}
+  {% for route in routes %}
+  <article class="route">
+    <header>
+      <strong>{{ route.name }}</strong>
+      <span class="pill">{{ "فعال" if route.enabled else "خاموش" }}</span>
+    </header>
+    <p>{{ route.source_title or route.source_external_id }} → {{ route.dest_title or route.dest_external_id }}</p>
+    <form method="post" action="/routes/{{ route.id }}/destination" class="row">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>تغییر مقصد واتساپ
+        <select name="dest_id" required>
+          {% for ch in destinations %}
+          <option value="{{ ch.id }}"{% if ch.id == route.dest_channel_id %} selected{% endif %}>{{ ch.title or ch.external_id }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <button type="submit">ذخیره مقصد</button>
+    </form>
+    <p class="muted">بک‌فیل: {{ route.backfill_status }}{% if route.backfill_fetched is not none %}، {{ route.backfill_fetched }} پست{% endif %}</p>
+    {% if route.backfill_note %}<p class="warn-text">{{ route.backfill_note }}</p>{% endif %}
+    <p class="muted">{% if route.cleanup_enabled %}حذف همه پیوندها و منشن‌ها روشن است{% else %}حذف پیوندها خاموش است{% endif %}</p>
+    <form method="post" action="/routes/{{ route.id }}/cleanup" class="stack">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label class="check"><input type="checkbox" name="cleanup_enabled"{% if route.cleanup_enabled %} checked{% endif %}> حذف همه پیوندها و منشن‌ها</label>
+      <p class="muted">آدرس‌های http و www و t.me و @نام‌کاربری حذف می‌شوند. پیش‌فرض روشن است.</p>
+      <label>متن‌هایی که باید حذف شوند
+        <textarea name="cleanup_patterns" rows="8" placeholder="هر خط یک عبارت، مثلاً اکوگلد مرجع قیمت طلا">{{ route.cleanup_patterns or "" }}</textarea>
+      </label>
+      <p class="muted">تطبیق با نادیده گرفتن تفاوت ی/ي و ک/ك و فاصله و نیم‌فاصله انجام می‌شود. برای عبارت منظم با re: شروع کنید.</p>
+      <label>از این عبارت تا پایان حذف شود
+        <input name="cleanup_cut_from" maxlength="500" placeholder="اختیاری، مثلاً اکوگلد" value="{{ route.cleanup_cut_from or "" }}">
+      </label>
+      <label>امضای کانال
+        <textarea name="cleanup_replacement" rows="4" maxlength="2000" placeholder="مثلاً @MyChannel یا پیوند کانال شما">{{ route.cleanup_replacement or "" }}</textarea>
+      </label>
+      <p class="muted">بعد از پاکسازی، با یک خط خالی فاصله در پایان پست اضافه می‌شود. پیوندها و منشن‌های امضا حذف نمی‌شوند. اگر خالی باشد، امضا اضافه نمی‌شود. برای پست فقط‌رسانه، همین متن به‌عنوان توضیح استفاده می‌شود.</p>
+      <div class="cleanup-preview" data-cleanup-preview>
+        <label>نمونه پست برای پیش‌نمایش
+          <textarea name="preview_text" rows="6" placeholder="یک نمونه پست را اینجا بچسبانید"></textarea>
+        </label>
+        <button type="button" data-preview-button>پیش‌نمایش</button>
+        <pre class="preview-output" data-preview-output hidden></pre>
+      </div>
+      <button type="submit">ذخیره پاکسازی متن</button>
+    </form>
+    <div class="row">
+      <form method="post" action="/routes/{{ route.id }}/toggle">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="enabled" value="{{ 0 if route.enabled else 1 }}">
+        <button type="submit">{{ "خاموش کردن" if route.enabled else "روشن کردن" }}</button>
+      </form>
+      <form method="post" action="/routes/{{ route.id }}/backfill">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="count" value="10">
+        <button type="submit">بک‌فیل ۱۰</button>
+      </form>
+      <form method="post" action="/routes/{{ route.id }}/backfill">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="count" value="20">
+        <button type="submit">بک‌فیل ۲۰</button>
+      </form>
+      <form method="post" action="/routes/{{ route.id }}/delete" data-confirm="این مسیر حذف شود؟">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button type="submit" class="danger">حذف</button>
+      </form>
+    </div>
+  </article>
+  {% endfor %}
+</section>
+{% endblock %}

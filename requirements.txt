@@ -1,0 +1,7 @@
+fastapi==0.165.0
+uvicorn==0.55.0
+python-multipart==0.0.34
+Jinja2==3.1.6
+Telethon==1.46.0
+playwright==1.65.3
+PySocks==1.7.1

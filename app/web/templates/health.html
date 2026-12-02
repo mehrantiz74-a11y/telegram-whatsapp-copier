@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}سلامت{% endblock %}
+{% block body %}
+<h1>گزارش سلامت</h1>
+<p id="st-rss">حافظه فعلی: پنل {{ status.rss_python_mb }} · مرورگر {{ status.rss_browser_mb }} · جمع {{ status.rss_total_mb }} مگابایت</p>
+<section class="table-wrap">
+  <table>
+    <thead><tr><th>زمان</th><th>سطح</th><th>بخش</th><th>پیام</th></tr></thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td class="mono">{{ row.created_at }}</td>
+        <td>{{ row.level }}</td>
+        <td>{{ row.component }}</td>
+        <td>{{ row.message }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="4">هنوز رویدادی ثبت نشده است.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endblock %}

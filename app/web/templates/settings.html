@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block title %}تنظیمات{% endblock %}
+{% block body %}
+<h1>تنظیمات و اتصال</h1>
+<section class="card" id="wa-box">
+  <h2>واتساپ</h2>
+  <p id="wa-hint">وضعیت: {{ labels.whatsapp.get(status.whatsapp, status.whatsapp) }} {{ status.whatsapp_detail }}</p>
+  <img id="wa-qr" alt="کد QR واتساپ" src="/whatsapp/qr.png"{% if status.whatsapp != 'qr' %} hidden{% endif %}>
+  <div class="row">
+    <form method="post" action="/whatsapp/start"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">اجرای واتساپ وب و نمایش QR</button></form>
+    <form method="post" action="/whatsapp/restart"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">ری‌استارت مرورگر</button></form>
+  </div>
+  <p class="muted">یک نشست، یک صفحه. اگر QR نمی‌آید، خطا در بخش سلامت ثبت می‌شود و موفق فرض نمی‌شود.</p>
+</section>
+<section class="card">
+  <h2>تلگرام</h2>
+  <p>وضعیت: {{ labels.telegram.get(status.telegram, status.telegram) }} {{ status.telegram_detail }}</p>
+  <form method="post" action="/telegram/send-code" class="row">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>شماره با کد کشور<input name="phone" placeholder="+98912…" required></label>
+    <button type="submit">ارسال کد</button>
+  </form>
+  <form method="post" action="/telegram/sign-in" class="row">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>کد<input name="code" required></label>
+    <button type="submit">تأیید کد</button>
+  </form>
+  <form method="post" action="/telegram/password" class="row">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>رمز دومرحله‌ای<input name="password" type="password"></label>
+    <button type="submit">تأیید رمز</button>
+  </form>
+  <form method="post" action="/telegram/logout">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button type="submit" class="danger">خروج از تلگرام</button>
+  </form>
+</section>
+<section class="card">
+  <h2>پارامترها</h2>
+  <form method="post" action="/settings" class="stack">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>api_id
+      <input name="telegram_api_id" inputmode="numeric" placeholder="{% if api_id_set %}ذخیره شده؛ برای تعویض بنویسید{% else %}از my.telegram.org{% endif %}">
+    </label>
+    <label>api_hash
+      <input name="telegram_api_hash" autocomplete="off" placeholder="{% if api_hash_set %}ذخیره شده؛ خالی بماند تا عوض نشود{% endif %}">
+    </label>
+    {% for key, spec in specs.items() %}
+      {% if spec.kind == 'bool' %}
+      <label class="check"><input type="checkbox" name="{{ key }}" {% if values[key] %}checked{% endif %}> {{ spec.label }}</label>
+      {% elif spec.kind == 'choice' %}
+      <label>{{ spec.label }}
+        <select name="{{ key }}">
+          {% for choice in spec.choices %}
+          <option value="{{ choice }}" {% if values[key] == choice %}selected{% endif %}>{{ choice }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      {% else %}
+      <label>{{ spec.label }}
+        <input name="{{ key }}" value="{{ values[key] }}">
+      </label>
+      {% endif %}
+    {% endfor %}
+    <fieldset>
+      <legend>تعویض رمز پنل</legend>
+      <label>رمز فعلی<input type="password" name="current_password" autocomplete="current-password"></label>
+      <label>رمز جدید<input type="password" name="new_password" autocomplete="new-password"></label>
+    </fieldset>
+    <button type="submit">ذخیره تنظیمات</button>
+  </form>
+</section>
+{% endblock %}

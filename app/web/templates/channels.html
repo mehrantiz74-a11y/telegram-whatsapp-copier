@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}کانال‌ها{% endblock %}
+{% block body %}
+<h1>کانال‌ها</h1>
+<p>کشف، کانال‌های تلگرامی که عضو هستید و کانال‌های واتساپ همین نشست را می‌آورد. اگر نقش اشتباه بود، خودتان قفلش کنید.</p>
+<form method="post" action="/channels/discover">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit">به‌روزرسانی فهرست</button>
+</form>
+<section class="card">
+  <h2>افزودن دستی</h2>
+  <form method="post" action="/channels" class="stack">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>سکو
+      <select name="platform">
+        <option value="telegram">تلگرام</option>
+        <option value="whatsapp">واتساپ</option>
+      </select>
+    </label>
+    <label>شناسه<input name="external_id" required placeholder="-100… یا 123@newsletter"></label>
+    <label>عنوان<input name="title"></label>
+    <label>نقش
+      <select name="role">
+        <option value="source">مبدأ</option>
+        <option value="destination">مقصد</option>
+        <option value="both">هر دو</option>
+        <option value="unknown">نامشخص</option>
+      </select>
+    </label>
+    <button type="submit">ثبت</button>
+  </form>
+</section>
+<section class="table-wrap">
+  <table>
+    <thead>
+      <tr><th>عنوان</th><th>سکو</th><th>شناسه</th><th>نقش</th><th>عضویت</th><th>محافظت</th><th>آخرین دیده‌شده</th><th></th></tr>
+    </thead>
+    <tbody>
+      {% for ch in channels %}
+      <tr>
+        <td>{{ ch.title or "—" }}</td>
+        <td>{{ ch.platform }}</td>
+        <td class="mono">{{ ch.external_id }}</td>
+        <td>{{ ch.role }}{% if ch.role_locked %} · قفل{% endif %}</td>
+        <td>{{ ch.membership or "—" }}</td>
+        <td>{{ "بله" if ch.protected else "خیر" }}</td>
+        <td class="mono">{{ ch.last_seen_id or "—" }}</td>
+        <td>
+          <form method="post" action="/channels/{{ ch.id }}/role" class="inline">
+            <input type="hidden" name="csrf" value="{{ csrf }}">
+            <select name="role">
+              {% for role in ["source", "destination", "both", "unknown"] %}
+              <option value="{{ role }}" {% if ch.role == role %}selected{% endif %}>{{ role }}</option>
+              {% endfor %}
+            </select>
+            <button type="submit">قفل نقش</button>
+          </form>
+        </td>
+      </tr>
+      {% else %}
+      <tr><td colspan="8">کانالی ثبت نشده. بعد از اتصال حساب‌ها فهرست را به‌روز کنید.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endblock %}

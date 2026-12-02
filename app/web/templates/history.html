@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}تاریخچه{% endblock %}
+{% block body %}
+<h1>تاریخچه ارسال</h1>
+<p>خطا، نوع پشتیبانی‌نشده، و ارسال تأییدشده هر کدام یک ردیف دارند. چیزی بی‌صدا حذف نمی‌شود.</p>
+<form method="get" action="/history" class="row">
+  <label>مسیر
+    <select name="route_id">
+      <option value="">همه</option>
+      {% for route in routes %}
+      <option value="{{ route.id }}" {% if route_id == route.id %}selected{% endif %}>{{ route.name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>وضعیت
+    <select name="status">
+      {% for item in ["", "sent", "error", "unsupported", "rejected"] %}
+      <option value="{{ item }}" {% if status == item %}selected{% endif %}>{{ item or "همه" }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <button type="submit">صافی</button>
+</form>
+<section class="table-wrap">
+  <table>
+    <thead>
+      <tr><th>زمان</th><th>مسیر</th><th>مبدأ</th><th>نوع</th><th>وضعیت</th><th>خطا</th><th>شناسه مقصد</th></tr>
+    </thead>
+    <tbody>
+      {% for row in rows %}
+      <tr>
+        <td class="mono">{{ row.created_at }}</td>
+        <td>{{ row.route_name or row.route_id }}</td>
+        <td class="mono">{{ row.source_message_id }}:{{ row.part_index }}</td>
+        <td>{{ row.kind }}</td>
+        <td>{{ row.status }}</td>
+        <td>{{ row.error or "—" }}</td>
+        <td class="mono">{{ row.dest_message_id or "—" }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="7">هنوز ارسالی ثبت نشده است.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% if rows|length == 50 %}
+<p><a href="/history?offset={{ offset + 50 }}&status={{ status }}{% if route_id %}&route_id={{ route_id }}{% endif %}">صفحه بعد</a></p>
+{% endif %}
+{% endblock %}

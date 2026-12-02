@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf }}">
+  <title>{% block title %}کپی کانال{% endblock %}</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="nav">
+      <a class="brand" href="/">کپی کانال</a>
+      <a href="/">داشبورد</a>
+      <a href="/routes">مسیرها</a>
+      <a href="/channels">کانال‌ها</a>
+      <a href="/history">تاریخچه ارسال</a>
+      <a href="/settings">تنظیمات و اتصال</a>
+      <a href="/health">سلامت</a>
+      <a href="/backup">پشتیبان</a>
+      <form method="post" action="/logout" class="logout">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button type="submit">خروج</button>
+      </form>
+    </aside>
+    <main>
+      {% if flash %}<p class="flash" role="status">{{ flash }}</p>{% endif %}
+      {% block body %}{% endblock %}
+      <p class="foot">نسخه {{ version }} · یک فرایند، یک مرورگر، صف SQLite</p>
+    </main>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
