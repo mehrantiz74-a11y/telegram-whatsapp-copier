@@ -72,6 +72,11 @@ input, select, textarea {
 .row { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: end; margin: 0.4rem 0; }
 .muted { color: var(--muted); }
 .flash { background: #f3e1c4; border: 1px solid #e0c291; padding: 0.55rem 0.7rem; border-radius: 8px; }
+.banner { padding: 0.65rem 0.85rem; border-radius: 8px; margin-bottom: 0.8rem; border: 1px solid; font-weight: 600; }
+.banner[hidden] { display: none; }
+.banner a { margin-inline-start: 0.6rem; font-weight: 700; }
+.banner-temporary { background: #fff4d6; border-color: #e8c76a; color: #5d4500; }
+.banner-revoked { background: #fbe0dc; border-color: #d98a80; color: #6f1d14; }
 .empty, .warn-text { color: var(--accent); }
 .pill { background: #efe2d2; border-radius: 999px; padding: 0.1rem 0.5rem; font-size: 0.85rem; }
 .route { border-top: 1px solid var(--line); padding: 0.7rem 0; }

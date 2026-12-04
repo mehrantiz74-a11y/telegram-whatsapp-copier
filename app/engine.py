@@ -32,7 +32,7 @@ from app.domain import (
 )
 from app.media_server import MediaServer, MediaStore
 from app.rss import rss_report
-from app.telegram_link import ProtectedContent, RetryLater, TelegramLink
+from app.telegram_link import ProtectedContent, RetryLater, TelegramLink, TelegramOffline, is_auth_lost, is_network_error
 from app.whatsapp.sidecar import SidecarWhatsApp
 from app.whatsapp.wajs import WaJsAdapter
 
@@ -90,6 +90,7 @@ class Engine:
             asyncio.create_task(self._poller(), name="poller"),
             asyncio.create_task(self._backfill(), name="backfill"),
             asyncio.create_task(self._maintainer(), name="maintainer"),
+            asyncio.create_task(self._telegram_supervisor(), name="telegram-supervisor"),
             asyncio.create_task(self._boot_whatsapp(), name="wa-boot"),
         ]
         self.repo.health("info", "engine", "موتور کپی شروع شد")
@@ -260,13 +261,39 @@ class Engine:
             except asyncio.TimeoutError:
                 continue
 
+    async def _telegram_supervisor(self) -> None:
+        def needs_poll() -> bool:
+            return any(c["platform"] == "telegram" for c in self.repo.source_channels_for_routes())
+
+        def stale_after() -> float:
+            return max(180.0, 6.0 * float(self.settings()["poll_interval_seconds"]))
+
+        await self.tg.supervise(
+            self._stop,
+            needs_poll=needs_poll,
+            report=lambda level, message: self.repo.health(level, "telegram", message),
+            stale_after=stale_after,
+        )
+
     async def _sync_sources(self) -> None:
         for channel in self.repo.source_channels_for_routes():
             try:
                 await self._sync_channel(channel)
+                if channel["platform"] == "telegram" and self.tg.state == "connected":
+                    self.tg.mark_poll_ok()
+            except TelegramOffline:
+                continue  # the panel banner and the supervisor already report this
             except RetryLater as exc:
+                if channel["platform"] == "telegram":
+                    self.tg.mark_poll_ok()  # Telegram answered (flood wait); the link is alive
                 self.repo.health("warning", channel["platform"], str(exc))
             except Exception as exc:
+                if channel["platform"] == "telegram":
+                    if is_auth_lost(exc):
+                        self.tg.note_auth_lost(exc, lambda level, message: self.repo.health(level, "telegram", message))
+                        continue
+                    if not is_network_error(exc):
+                        self.tg.mark_poll_ok()  # an RPC error is still an answer
                 self.repo.health("error", channel["platform"], f"{channel['external_id']}: {exc}")
 
     async def _resolved_telegram_id(self, channel: dict) -> str:
@@ -439,6 +466,10 @@ class Engine:
                 outcome = await self._deliver(job)
             except RetryLater as exc:
                 outcome = {"ok": False, "error": str(exc), "retry_after": exc.seconds}
+            except TelegramOffline:
+                self.repo.defer_job(job["id"], 30)
+                self._next_send_at = time.time() + 1.0
+                continue
             except Exception as exc:
                 outcome = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             if outcome.get("ok") and outcome.get("id"):
@@ -534,6 +565,8 @@ class Engine:
         locator = payload.get("locator") or {}
         platform = locator.get("platform")
         if platform == "telegram":
+            if self.tg.state != "connected":
+                raise TelegramOffline()
             await self.tg.download(locator, dest)
             return
         if platform == "whatsapp":
@@ -577,6 +610,8 @@ class Engine:
         return {
             "telegram": self.tg.state,
             "telegram_detail": self.tg.detail,
+            "telegram_connection": self.tg.connection_info(),
+            "banner": self.tg.banner(),
             "telegram_phone": self.tg.phone_masked,
             "telegram_ipv6": bool(self.settings().get("telegram_use_ipv6")),
             "whatsapp": wa_state,

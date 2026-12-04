@@ -151,6 +151,7 @@ class Repository:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._now = now_fn or time.time
         self._lock = threading.Lock()
+        self._health_seen: dict[tuple[str, str, str], list[float]] = {}
         self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -853,6 +854,17 @@ class Repository:
             )
             return int(cur.rowcount)
 
+    def defer_job(self, job_id: int, seconds: float) -> bool:
+        """Put a ``sending`` job back without using up one of its retries (a source
+        that is temporarily offline is not the job's fault)."""
+        now = self.now()
+        with self._tx() as conn:
+            cur = conn.execute(
+                "UPDATE jobs SET status='retry', next_attempt_at=?, updated_at=? WHERE id=? AND status='sending'",
+                (now + float(seconds), now, int(job_id)),
+            )
+            return cur.rowcount == 1
+
     def release_stuck_sending(self, older_than: float) -> int:
         with self._tx() as conn:
             cur = conn.execute(
@@ -901,9 +913,26 @@ class Repository:
             rows = conn.execute(sql, args).fetchall()
         return [dict(row) for row in rows]
 
-    def health(self, level: str, component: str, message: str) -> None:
+    HEALTH_DEDUPE_SECONDS = 600.0
+
+    def health(self, level: str, component: str, message: str, *, dedupe: bool = True) -> None:
+        """Append to the health log. The same warning or error repeated within
+        ten minutes is counted, not stored again, and the count is appended to the
+        next stored copy."""
         now = self.now()
         clean = redact(message)[:2000]
+        if dedupe and level in {"warning", "error"}:
+            key = (level, component, clean)
+            seen = self._health_seen.get(key)
+            if seen is not None and now - seen[0] < self.HEALTH_DEDUPE_SECONDS:
+                seen[1] += 1
+                return
+            suppressed = int(seen[1]) if seen else 0
+            if len(self._health_seen) > 500:
+                self._health_seen.clear()
+            self._health_seen[key] = [now, 0]
+            if suppressed:
+                clean = f"{clean} (تکرار شده: {suppressed} بار)"[:2000]
         with self._tx() as conn:
             conn.execute(
                 "INSERT INTO health_log(level, component, message, created_at) VALUES(?,?,?,?)",

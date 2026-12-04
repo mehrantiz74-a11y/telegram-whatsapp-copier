@@ -24,6 +24,10 @@
       </form>
     </aside>
     <main>
+      <div id="tg-banner" class="banner{% if banner %} banner-{{ banner.kind }}{% endif %}" role="alert"{% if not banner %} hidden{% endif %}>
+        <span id="tg-banner-text">{% if banner %}{{ banner.text }}{% endif %}</span>
+        <a id="tg-banner-link" href="{% if banner %}{{ banner.href }}{% else %}/settings{% endif %}"{% if not banner or not banner.href %} hidden{% endif %}>{% if banner %}{{ banner.link }}{% endif %}</a>
+      </div>
       {% if flash %}<p class="flash" role="status">{{ flash }}</p>{% endif %}
       {% block body %}{% endblock %}
       <p class="foot">نسخه {{ version }} · یک فرایند، یک مرورگر، صف SQLite</p>

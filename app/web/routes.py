@@ -25,6 +25,9 @@ TG_LABELS = {
     "code_required": "منتظر کد ورود",
     "password_required": "منتظر رمز دومرحله‌ای",
     "connected": "متصل",
+    "connecting": "در حال اتصال",
+    "reconnecting": "قطع موقت؛ در حال اتصال دوباره",
+    "session_revoked": "نشست باطل شده؛ ورود دوباره لازم است",
     "error": "خطا",
 }
 WA_LABELS = {
@@ -47,6 +50,8 @@ def install(app: FastAPI) -> None:
         body = {"ok": True}
         if engine is not None:
             body["telegram"] = engine.tg.state
+            if engine.tg.state not in {"connected", "unconfigured"}:
+                body["telegram_down_seconds"] = engine.tg.connection_info()["down_seconds"]
             body["whatsapp"] = engine.wa.state if engine.wa is not None else "stopped"
         return body
 
@@ -563,6 +568,8 @@ def _status(app: FastAPI) -> dict:
             "telegram_detail": "موتور در این فرایند خاموش است",
             "telegram_phone": "",
             "telegram_ipv6": False,
+            "telegram_connection": {},
+            "banner": None,
             "whatsapp": "disabled",
             "whatsapp_detail": "",
             "whatsapp_backend": "wajs",
@@ -581,7 +588,9 @@ def _labels() -> dict:
 
 def _ctx(request: Request, **extra):
     flash = unquote(request.state.flash) if request.state.flash else ""
-    return {"csrf": request.state.csrf, "flash": flash, "version": "1.0.0", **extra}
+    engine = getattr(request.app.state, "engine", None)
+    banner = engine.tg.banner() if engine is not None else None
+    return {"csrf": request.state.csrf, "flash": flash, "version": "1.0.0", "banner": banner, **extra}
 
 
 def _require_page(request: Request) -> None:

@@ -7,13 +7,50 @@ catch-up that holds the API lock cannot deadlock on an incoming update.
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 
 from app.domain import NormalizedPost, Part, parse_proxy, parse_telegram_input
 
 
+# Telegram answers like these mean the session itself is gone (logged out from
+# another device, terminated, account removed). Reconnecting cannot fix them.
+AUTH_LOST_NAMES = frozenset(
+    {
+        "AuthKeyUnregisteredError",
+        "AuthKeyInvalidError",
+        "AuthKeyDuplicatedError",
+        "SessionRevokedError",
+        "SessionExpiredError",
+        "UserDeactivatedError",
+        "UserDeactivatedBanError",
+    }
+)
+
+
+def is_auth_lost(exc: BaseException) -> bool:
+    """True when ``exc`` says the Telegram session was revoked or is no longer valid."""
+    return any(cls.__name__ in AUTH_LOST_NAMES for cls in type(exc).__mro__)
+
+
+def is_network_error(exc: BaseException) -> bool:
+    """True for failures of the connection itself, not of a Telegram answer."""
+    return isinstance(exc, (ConnectionError, OSError, TimeoutError, asyncio.TimeoutError, EOFError))
+
+
+def _client_connected(client) -> bool:
+    try:
+        return bool(client.is_connected())
+    except Exception:
+        return False
+
+
 class ProtectedContent(Exception):
     pass
+
+
+class TelegramOffline(RuntimeError):
+    """Telegram is reconnecting or needs a login; the job should wait, not fail."""
 
 
 class RetryLater(Exception):
@@ -23,9 +60,18 @@ class RetryLater(Exception):
 
 
 class TelegramLink:
-    def __init__(self, session_path: Path) -> None:
+    """Telethon user session with a self-healing connection.
+
+    ``state`` is *live*: while the stored state says "connected" but the client's
+    socket is down it reads "reconnecting". ``supervise`` is the single place that
+    reconnects (exponential backoff, never gives up on network errors) and the
+    watchdog that notices a connection that looks open but stopped answering.
+    Only an explicit session-revoked answer from Telegram stops the retries.
+    """
+
+    def __init__(self, session_path: Path, *, client_factory=None, clock=time.time) -> None:
         self.session_path = session_path
-        self.state = "unconfigured"
+        self._state = "unconfigured"
         self.detail = ""
         self.phone_masked = ""
         self.on_post = None
@@ -37,9 +83,89 @@ class TelegramLink:
         self._id_cache: dict[str, str] = {}
         self._entity_cache: dict[str, object] = {}
         self.use_ipv6 = False
+        self._client_factory = client_factory
+        self._clock = clock
+        self._creds: tuple[int, str, str] | None = None
+        self._opening = False
+        self._connected_at = clock()
+        self.last_poll_ok = 0.0
+        self._down_since: float | None = None
+        self._attempts = 0
+        self._next_try_at = 0.0
+        self._retry_delay = 0.0
+        self._last_error = ""
+
+    # -- state ---------------------------------------------------------------
+    @property
+    def state(self) -> str:
+        stored = self._state
+        if stored == "connected":
+            client = self._client
+            if client is None or not _client_connected(client):
+                return "reconnecting"
+        return stored
+
+    @state.setter
+    def state(self, value: str) -> None:
+        self._state = value
+        if value == "connected":
+            self._connected_at = self._clock()
 
     def configured(self) -> bool:
-        return self._client is not None or self.state not in {"unconfigured"}
+        return self._client is not None or self._state not in {"unconfigured"}
+
+    def mark_poll_ok(self) -> None:
+        """Called after a poll got an answer from Telegram (success or an RPC error)."""
+        self.last_poll_ok = self._clock()
+
+    def connection_info(self) -> dict:
+        now = self._clock()
+        down = int(now - self._down_since) if self._down_since is not None else 0
+        return {
+            "state": self.state,
+            "down_seconds": down,
+            "attempts": self._attempts,
+            "retry_in": max(0, int(self._next_try_at - now)) if self._down_since is not None else 0,
+            "last_error": self._last_error,
+        }
+
+    def banner(self) -> dict | None:
+        """Persian banner for the panel; ``kind`` tells a temporary drop from a revoked session."""
+        state = self.state
+        if state == "session_revoked":
+            return {
+                "kind": "revoked",
+                "text": "نشست تلگرام باطل شده است (مثلاً از گوشی یا دستگاه دیگری بسته شده). کپی از تلگرام تا ورود دوباره متوقف است.",
+                "href": "/settings",
+                "link": "ورود دوباره به تلگرام",
+            }
+        if state in {"reconnecting", "error"}:
+            info = self.connection_info()
+            text = "ارتباط تلگرام موقتاً قطع است. برنامه خودش دوباره وصل می‌شود و نیازی به ورود دوباره نیست."
+            if info["down_seconds"]:
+                text += f" مدت قطع: {_fa_duration(info['down_seconds'])}."
+            if info["retry_in"]:
+                text += f" تلاش بعدی: {info['retry_in']} ثانیه دیگر."
+            return {"kind": "temporary", "text": text, "href": "", "link": ""}
+        return None
+
+    # -- connection ----------------------------------------------------------
+    def _make_client(self, api_id: int, api_hash: str, proxy_url: str):
+        if self._client_factory is not None:
+            return self._client_factory(self.session_path, api_id, api_hash, proxy_url, self.use_ipv6)
+        from telethon import TelegramClient
+
+        return TelegramClient(
+            str(self.session_path),
+            int(api_id),
+            api_hash,
+            proxy=_telethon_proxy(proxy_url),
+            use_ipv6=self.use_ipv6,
+            connection_retries=3,
+            retry_delay=2,
+            auto_reconnect=True,
+            flood_sleep_threshold=0,
+        )
 
     async def open(self, api_id: int | None, api_hash: str | None, *, use_ipv6: bool, proxy_url: str) -> None:
         if not api_id or not api_hash:
@@ -47,44 +173,41 @@ class TelegramLink:
             self.detail = "api_id و api_hash ذخیره نشده است"
             return
         self.use_ipv6 = bool(use_ipv6)
-        async with self._api_lock:
-            await self._close_unlocked()
-            self._id_cache.clear()
-            self._entity_cache.clear()
-            from telethon import TelegramClient
-
-            proxy = _telethon_proxy(proxy_url)
-            self.session_path.parent.mkdir(parents=True, exist_ok=True)
-            self._client = TelegramClient(
-                str(self.session_path),
-                int(api_id),
-                api_hash,
-                proxy=proxy,
-                use_ipv6=self.use_ipv6,
-                connection_retries=3,
-                retry_delay=2,
-                auto_reconnect=True,
-                flood_sleep_threshold=0,
-            )
-            self._bind_events()
-            try:
-                await self._client.connect()
-            except Exception as exc:
-                self.state = "error"
-                self.detail = f"telegram_connect_failed: {type(exc).__name__}: {exc}"
-                return
-            try:
-                authorized = await self._client.is_user_authorized()
-            except Exception as exc:
-                self.state = "error"
-                self.detail = f"telegram_auth_check_failed: {exc}"
-                return
-            if authorized:
-                self.state = "connected"
-                self.detail = ""
-            else:
-                self.state = "needs_login"
-                self.detail = "نشست تلگرام هنوز وارد نشده است"
+        self._creds = (int(api_id), api_hash, proxy_url)
+        self._opening = True
+        try:
+            async with self._api_lock:
+                await self._close_unlocked()
+                self._id_cache.clear()
+                self._entity_cache.clear()
+                self._state = "connecting"
+                self.session_path.parent.mkdir(parents=True, exist_ok=True)
+                self._client = self._make_client(int(api_id), api_hash, proxy_url)
+                self._bind_events()
+                self._reset_retry()
+                try:
+                    await self._client.connect()
+                except Exception as exc:
+                    # The supervisor keeps retrying; the session itself is untouched.
+                    self.state = "error"
+                    self.detail = f"telegram_connect_failed: {type(exc).__name__}: {exc}"
+                    self._last_error = type(exc).__name__
+                    return
+                try:
+                    authorized = await self._client.is_user_authorized()
+                except Exception as exc:
+                    self.state = "error"
+                    self.detail = f"telegram_auth_check_failed: {exc}"
+                    self._last_error = type(exc).__name__
+                    return
+                if authorized:
+                    self.state = "connected"
+                    self.detail = ""
+                else:
+                    self.state = "needs_login"
+                    self.detail = "نشست تلگرام هنوز وارد نشده است"
+        finally:
+            self._opening = False
 
     async def close(self) -> None:
         async with self._api_lock:
@@ -99,10 +222,10 @@ class TelegramLink:
             except Exception:
                 pass
 
-    def _bind_events(self) -> None:
+    def _bind_events(self, client=None) -> None:
         from telethon import events
 
-        client = self._client
+        client = client or self._client
 
         @client.on(events.Album)
         async def on_album(event):
@@ -125,6 +248,145 @@ class TelegramLink:
             if post and self.on_post:
                 await self.on_post(post)
 
+    # -- supervisor ----------------------------------------------------------
+    def _reset_retry(self) -> None:
+        self._down_since = None
+        self._attempts = 0
+        self._next_try_at = 0.0
+        self._retry_delay = 0.0
+
+    def note_auth_lost(self, exc: BaseException, report=None) -> None:
+        """An API call said the session is gone: stop retrying and ask for a new login."""
+        if self._state == "session_revoked":
+            return
+        self.state = "session_revoked"
+        self.detail = f"نشست تلگرام باطل شد ({type(exc).__name__})"
+        self._reset_retry()
+        if report:
+            report("error", f"نشست تلگرام باطل شده است ({type(exc).__name__}). برای ادامه باید دوباره وارد شوید.")
+
+    async def supervise(
+        self,
+        stop: asyncio.Event,
+        *,
+        needs_poll=lambda: True,
+        report=None,
+        stale_after=lambda: 180.0,
+        interval: float = 5.0,
+        backoff_base: float = 5.0,
+        backoff_cap: float = 300.0,
+    ) -> None:
+        while not stop.is_set():
+            try:
+                await self.supervise_once(
+                    needs_poll=needs_poll,
+                    report=report,
+                    stale_after=float(stale_after()),
+                    backoff_base=backoff_base,
+                    backoff_cap=backoff_cap,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # the supervisor itself must never die
+                if report:
+                    report("error", f"نگهبان اتصال تلگرام: {type(exc).__name__}: {exc}")
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=interval)
+            except asyncio.TimeoutError:
+                continue
+
+    async def supervise_once(
+        self,
+        *,
+        needs_poll=lambda: True,
+        report=None,
+        stale_after: float = 180.0,
+        backoff_base: float = 5.0,
+        backoff_cap: float = 300.0,
+    ) -> None:
+        client = self._client
+        if client is None or self._opening or self._creds is None or self._state not in {"connected", "error"}:
+            if self._state not in {"connected", "error"}:
+                self._reset_retry()
+            return
+        now = self._clock()
+        live = _client_connected(client)
+        if live and self._state == "connected":
+            if self._down_since is not None:
+                self._reset_retry()
+            baseline = max(self.last_poll_ok, self._connected_at)
+            if needs_poll() and now - baseline > stale_after:
+                if report:
+                    report("warning", f"تلگرام {int(now - baseline)} ثانیه جواب نداده است؛ اتصال از نو ساخته می‌شود")
+                await self._drop_client(client)
+                self._down_since = now
+                self._attempts = 0
+                self._next_try_at = now
+            else:
+                return
+        if self._down_since is None:
+            self._down_since = now
+            self._attempts = 0
+            self._next_try_at = now
+            if report:
+                report("warning", "ارتباط تلگرام قطع شد؛ تلاش خودکار برای اتصال دوباره شروع شد")
+        if now < self._next_try_at:
+            return
+        await self._try_reconnect(report, backoff_base, backoff_cap)
+
+    async def _drop_client(self, client) -> None:
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=20)
+        except Exception:
+            pass
+
+    async def _try_reconnect(self, report, backoff_base: float, backoff_cap: float) -> None:
+        old = self._client
+        assert self._creds is not None
+        api_id, api_hash, proxy_url = self._creds
+        self._attempts += 1
+        if old is not None:
+            await self._drop_client(old)
+        fresh = None
+        try:
+            fresh = self._make_client(api_id, api_hash, proxy_url)
+            await asyncio.wait_for(fresh.connect(), timeout=90)
+            me = await asyncio.wait_for(fresh.get_me(), timeout=45)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if fresh is not None:
+                await self._drop_client(fresh)
+            if is_auth_lost(exc):
+                self.note_auth_lost(exc, (lambda lvl, msg: report(lvl, msg)) if report else None)
+                return
+            delay = min(backoff_cap, backoff_base * (2 ** (self._attempts - 1)))
+            self._retry_delay = delay
+            self._next_try_at = self._clock() + delay
+            self._last_error = type(exc).__name__
+            self.detail = f"اتصال دوباره ناموفق: {type(exc).__name__}"
+            if report:
+                report("warning", f"تلاش برای اتصال دوباره به تلگرام ناموفق بود ({type(exc).__name__})؛ ادامه می‌دهم")
+            return
+        self._client = fresh
+        self._bind_events(fresh)
+        if me is None:
+            # Connected fine, but Telegram no longer knows this session.
+            self.state = "session_revoked"
+            self.detail = "نشست تلگرام باطل شده است"
+            self._reset_retry()
+            if report:
+                report("error", "نشست تلگرام باطل شده است؛ برای ادامه باید دوباره وارد شوید")
+            return
+        down_for = int(self._clock() - (self._down_since or self._clock()))
+        self.state = "connected"
+        self.detail = ""
+        self._last_error = ""
+        self._reset_retry()
+        if report:
+            report("info", f"ارتباط تلگرام دوباره برقرار شد (قطع بود: {_fa_duration(down_for)})")
+
+    # -- login flow ----------------------------------------------------------
     async def request_code(self, phone: str) -> None:
         if self._client is None:
             raise RuntimeError("تلگرام پیکربندی نشده است")
@@ -181,7 +443,7 @@ class TelegramLink:
         from telethon.utils import get_peer_id
 
         if self.state != "connected" or self._client is None:
-            raise RuntimeError("تلگرام متصل نیست")
+            raise TelegramOffline("تلگرام متصل نیست")
         found = []
         async with self._api_lock:
             async for dialog in self._client.iter_dialogs():
@@ -206,7 +468,7 @@ class TelegramLink:
 
     async def resolve_entity(self, external_id: str) -> dict:
         if self._client is None or self.state != "connected":
-            raise RuntimeError("تلگرام متصل نیست")
+            raise TelegramOffline("تلگرام متصل نیست")
         async with self._api_lock:
             return await self._resolve_unlocked(external_id)
 
@@ -266,7 +528,7 @@ class TelegramLink:
 
     async def latest(self, external_id: str) -> dict | None:
         if self._client is None or self.state != "connected":
-            raise RuntimeError("تلگرام متصل نیست")
+            raise TelegramOffline("تلگرام متصل نیست")
         async with self._api_lock:
             entity = await self._entity_unlocked(external_id)
             async for message in self._client.iter_messages(entity, limit=1):
@@ -277,7 +539,7 @@ class TelegramLink:
 
     async def catchup(self, external_id: str, min_id: int, limit: int = 400) -> list[NormalizedPost]:
         if self._client is None or self.state != "connected":
-            raise RuntimeError("تلگرام متصل نیست")
+            raise TelegramOffline("تلگرام متصل نیست")
         key = f"tg:{external_id}"
         if self._flood_active(key):
             return []
@@ -298,7 +560,7 @@ class TelegramLink:
 
     async def fetch_recent(self, external_id: str, limit: int) -> tuple[list[NormalizedPost], str | None]:
         if self._client is None or self.state != "connected":
-            raise RuntimeError("تلگرام متصل نیست")
+            raise TelegramOffline("تلگرام متصل نیست")
         posts: list[NormalizedPost] = []
         async with self._api_lock:
             entity = await self._entity_unlocked(external_id)
@@ -316,7 +578,7 @@ class TelegramLink:
 
     async def download(self, locator: dict, dest: Path) -> None:
         if self._client is None or self.state != "connected":
-            raise RuntimeError("تلگرام متصل نیست")
+            raise TelegramOffline("تلگرام متصل نیست")
         dest.parent.mkdir(parents=True, exist_ok=True)
         async with self._api_lock:
             entity = await self._entity_unlocked(str(locator["channel_id"]))
@@ -475,3 +737,14 @@ def _entity_is_channel(entity) -> bool:
     if name in {"Channel", "PeerChannel"}:
         return True
     return bool(getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False))
+
+
+def _fa_duration(seconds: int) -> str:
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds} ثانیه"
+    minutes, sec = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes} دقیقه"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} ساعت و {minutes} دقیقه" if minutes else f"{hours} ساعت"

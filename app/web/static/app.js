@@ -10,12 +10,18 @@ const qr = document.querySelector("#wa-qr");
 const qrCard = document.querySelector("#wa-qr-card");
 const hint = document.querySelector("#wa-hint");
 const live = document.querySelector("#live-status");
+const banner = document.querySelector("#tg-banner");
+const bannerText = document.querySelector("#tg-banner-text");
+const bannerLink = document.querySelector("#tg-banner-link");
 const TG_LABELS = {
   unconfigured: "پیکربندی نشده",
   needs_login: "نیاز به ورود",
   code_required: "منتظر کد ورود",
   password_required: "منتظر رمز دومرحله‌ای",
   connected: "متصل",
+  connecting: "در حال اتصال",
+  reconnecting: "قطع موقت؛ در حال اتصال دوباره",
+  session_revoked: "نشست باطل شده؛ ورود دوباره لازم است",
   error: "خطا",
 };
 const WA_LABELS = {
@@ -29,10 +35,30 @@ const WA_LABELS = {
 };
 
 async function tick() {
-  if (!qr && !live) return;
-  const response = await fetch("/api/status", { headers: { Accept: "application/json" } });
-  if (!response.ok) return;
-  const data = await response.json();
+  if (!qr && !live && !banner) return;
+  let data;
+  try {
+    const response = await fetch("/api/status", { headers: { Accept: "application/json" } });
+    if (!response.ok) return;
+    data = await response.json();
+  } catch (error) {
+    return;
+  }
+  if (banner) {
+    const info = data.banner;
+    if (info) {
+      banner.hidden = false;
+      banner.className = "banner banner-" + info.kind;
+      bannerText.textContent = info.text;
+      if (bannerLink) {
+        bannerLink.hidden = !info.href;
+        bannerLink.href = info.href || "/settings";
+        bannerLink.textContent = info.link || "";
+      }
+    } else {
+      banner.hidden = true;
+    }
+  }
   const tg = document.querySelector("#st-tg");
   const wa = document.querySelector("#st-wa");
   const queue = document.querySelector("#st-queue");
@@ -58,9 +84,9 @@ async function tick() {
   }
 }
 
-if (qr || live) {
+if (qr || live || banner) {
   tick();
-  setInterval(tick, 3000);
+  setInterval(tick, qr || live ? 3000 : 10000);
 }
 
 document.querySelectorAll("[data-cleanup-preview]").forEach((box) => {
