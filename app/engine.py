@@ -10,6 +10,7 @@ import asyncio
 import base64
 import json
 import logging
+import os
 import time
 from pathlib import Path
 
@@ -32,11 +33,40 @@ from app.domain import (
 )
 from app.media_server import MediaServer, MediaStore
 from app.rss import rss_report
-from app.telegram_link import ProtectedContent, RetryLater, TelegramLink, TelegramOffline, is_auth_lost, is_network_error
+from app.telegram_link import (
+    ProtectedContent,
+    RetryLater,
+    TelegramCallAborted,
+    TelegramLink,
+    TelegramOffline,
+    TelegramTimeout,
+    is_auth_lost,
+    is_network_error,
+    media_timeout,
+)
 from app.whatsapp.sidecar import SidecarWhatsApp
 from app.whatsapp.wajs import WaJsAdapter
 
 log = logging.getLogger("copier.engine")
+
+# -- stall protection ----------------------------------------------------------
+GUARD_INTERVAL = 30.0  # the guardian checks everything this often
+ORPHAN_SENDING_SECONDS = 60.0  # a "sending" job the sender is not working on is put back
+WA_LIVE_CHECK_SECONDS = 60.0  # re-check the WhatsApp page before a send when older than this
+WA_DOWN_BANNER_SECONDS = 300.0
+SEND_STALL_SECONDS = 600.0  # ready backlog but nothing finished for this long = stalled sender
+POLL_STALL_MIN_SECONDS = 300.0  # no successful Telegram poll for this long = stalled poller
+SELF_RESTART_MIN_GAP = 1800.0  # never self-restart more often than this
+WA_BROKEN_RESTART_SECONDS = 600.0  # a disconnected (not QR) WhatsApp page this long gets a fresh browser
+WA_RESTART_MIN_GAP = 900.0
+WA_TEXT_TIMEOUT = 120.0
+WA_NOT_READY_ERRORS = {"whatsapp_not_connected", "browser_not_running", "bridge_missing"}
+
+
+def wa_file_timeout(size: int | None) -> float:
+    """Deadline for one WhatsApp file send, sized by the file."""
+    size = int(size) if size else 0
+    return min(900.0, 240.0 + size / (64 * 1024))
 
 WA_KIND = {
     "chat": "text",
@@ -72,6 +102,26 @@ class Engine:
         self._download = asyncio.Semaphore(1)
         self._backfill_active: int | None = None
         self.started_at = time.time()
+        # stall protection state
+        self._factories = {
+            "sender": self._sender,
+            "poller": self._poller,
+            "backfill": self._backfill,
+            "maintainer": self._maintainer,
+            "telegram-supervisor": self._telegram_supervisor,
+        }
+        self._named: dict[str, asyncio.Task] = {}
+        self._current_job: dict | None = None
+        self._last_progress = time.time()
+        self._wa_checked_at = 0.0
+        self._wa_down_since: float | None = None
+        self._wa_restarted_at = 0.0
+        self._sender_cancel_reason = ""
+        self._poll_recovery_at: float | None = None
+        self._send_recovery_at: float | None = None
+        self._exit = os._exit
+        self._exit_task: asyncio.Task | None = None
+        self.self_restart_marker = data_dir / "self-restart.json"
 
     def settings(self) -> dict:
         return effective_settings(self.repo.all_settings())
@@ -85,15 +135,30 @@ class Engine:
         if recovered:
             self.repo.health("warning", "queue", f"{recovered} ارسال ناتمام بعد از ری‌استارت به صف برگشت")
         await self.reload_telegram()
-        self._tasks = [
-            asyncio.create_task(self._sender(), name="sender"),
-            asyncio.create_task(self._poller(), name="poller"),
-            asyncio.create_task(self._backfill(), name="backfill"),
-            asyncio.create_task(self._maintainer(), name="maintainer"),
-            asyncio.create_task(self._telegram_supervisor(), name="telegram-supervisor"),
-            asyncio.create_task(self._boot_whatsapp(), name="wa-boot"),
-        ]
+        for name in self._factories:
+            self._spawn(name)
+        self._tasks.append(asyncio.create_task(self._boot_whatsapp(), name="wa-boot"))
+        self._tasks.append(asyncio.create_task(self._guardian(), name="guardian"))
         self.repo.health("info", "engine", "موتور کپی شروع شد")
+
+    def _spawn(self, name: str) -> asyncio.Task:
+        task = asyncio.create_task(self._factories[name](), name=name)
+        old = self._named.get(name)
+        if old is not None and old in self._tasks:
+            self._tasks.remove(old)
+        self._named[name] = task
+        self._tasks.append(task)
+        return task
+
+    async def _restart_task(self, name: str, reason: str = "") -> None:
+        """Cancel one worker (bounded wait) and start a fresh one."""
+        old = self._named.get(name)
+        if old is not None and not old.done():
+            if name == "sender":
+                self._sender_cancel_reason = reason or "restart"
+            old.cancel()
+            await asyncio.wait({old}, timeout=15)
+        self._spawn(name)
 
     async def _boot_whatsapp(self) -> None:
         try:
@@ -103,13 +168,12 @@ class Engine:
 
     async def stop(self) -> None:
         self._stop.set()
-        for task in self._tasks:
+        current = asyncio.current_task()
+        tasks = [task for task in self._tasks if task is not current]
+        for task in tasks:
             task.cancel()
-        for task in self._tasks:
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        if tasks:
+            await asyncio.wait(tasks, timeout=30)
         if self.wa is not None:
             await self.wa.stop()
         await self.tg.close()
@@ -250,10 +314,12 @@ class Engine:
         while not self._stop.is_set():
             interval = int(self.settings()["poll_interval_seconds"])
             try:
-                self.repo.release_stuck_sending(self.repo.now() - 180)
-                if self.wa is not None and self.wa.state in {"qr", "disconnected", "starting"}:
-                    await self.wa.refresh()
                 await self._sync_sources()
+            except asyncio.CancelledError:
+                if self._stop.is_set() or _being_cancelled():
+                    raise
+                # A cancelled Telethon request must never end the poller (it used to, silently).
+                self.repo.health("warning", "poll", "یک دور پایش ناگهان لغو شد؛ پایش ادامه دارد")
             except Exception as exc:
                 self.repo.health("error", "poll", f"{type(exc).__name__}: {exc}")
             try:
@@ -450,43 +516,140 @@ class Engine:
         self.repo.finish_backfill(route["id"], status, fetched, note)
         self.repo.health("info", "backfill", f"مسیر {route['id']}: {fetched} از {requested}")
 
+    async def _pause(self, seconds: float) -> None:
+        try:
+            await asyncio.wait_for(self._stop.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass
+
     async def _sender(self) -> None:
         while not self._stop.is_set():
-            job = self.repo.claim_next()
-            if job is None:
-                try:
-                    await asyncio.wait_for(self._stop.wait(), timeout=0.4)
-                except asyncio.TimeoutError:
-                    continue
-                continue
+            try:
+                await self._sender_step()
+            except asyncio.CancelledError:
+                if self._stop.is_set() or _being_cancelled():
+                    raise
+                self.repo.health("warning", "sender", "یک ارسال ناگهان لغو شد؛ ارسال ادامه دارد")
+                await asyncio.sleep(1)
+            except Exception as exc:
+                self.repo.health("error", "sender", f"{type(exc).__name__}: {exc}")
+                await asyncio.sleep(2)
+
+    async def _sender_step(self) -> None:
+        wa = self.wa
+        if wa is None or wa.state != "connected":
+            # Wait for WhatsApp instead of burning retries on jobs that cannot be sent.
+            self._last_progress = time.time()
+            await self._pause(3)
+            return
+        job = self.repo.claim_next()
+        if job is None:
+            self._last_progress = time.time()
+            await self._pause(0.4)
+            return
+        started = time.time()
+        self._current_job = {"id": int(job["id"]), "started": started, "deadline": started + self._job_budget(job)}
+        self._sender_cancel_reason = ""
+        finished = False
+        try:
             wait = self._next_send_at - time.time()
             if wait > 0:
-                await asyncio.sleep(wait)
+                await asyncio.sleep(min(wait, 180.0))
+            if not await self._whatsapp_live():
+                self.repo.defer_job(job["id"], 15)
+                finished = True
+                return
             try:
                 outcome = await self._deliver(job)
             except RetryLater as exc:
                 outcome = {"ok": False, "error": str(exc), "retry_after": exc.seconds}
-            except TelegramOffline:
+            except (TelegramOffline, TelegramCallAborted):
                 self.repo.defer_job(job["id"], 30)
                 self._next_send_at = time.time() + 1.0
-                continue
+                finished = True
+                return
+            except TelegramTimeout as exc:
+                outcome = {"ok": False, "error": f"telegram_timeout: {exc}"}
             except Exception as exc:
+                if is_network_error(exc):
+                    # Telegram dropped under the download: the source is offline, not the job's fault.
+                    self.repo.defer_job(job["id"], 30)
+                    self._next_send_at = time.time() + 1.0
+                    finished = True
+                    return
                 outcome = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            error = str(outcome.get("error") or "")
+            if not outcome.get("ok") and error in WA_NOT_READY_ERRORS:
+                self._wa_checked_at = 0.0
+                self.repo.defer_job(job["id"], 15)
+                finished = True
+                return
             if outcome.get("ok") and outcome.get("id"):
                 self.repo.mark_sent(job["id"], str(outcome["id"]))
             else:
-                settings = self.settings()
-                self.repo.mark_failed(
-                    job["id"],
-                    str(outcome.get("error") or "send_failed"),
-                    permanent=bool(outcome.get("permanent")),
-                    permanent_status=str(outcome.get("status") or "rejected"),
-                    max_retries=int(settings["max_retries"]),
-                    base=float(settings["retry_base_seconds"]),
-                    maximum=float(settings["retry_max_seconds"]),
-                    retry_after=outcome.get("retry_after"),
-                )
+                if "timeout" in error.lower():
+                    self._wa_checked_at = 0.0
+                self._mark_failed(job["id"], outcome)
             self._next_send_at = time.time() + float(self.settings()["send_interval_seconds"])
+            finished = True
+        finally:
+            if not finished:
+                try:
+                    if self._sender_cancel_reason == "watchdog":
+                        self._mark_failed(job["id"], {"ok": False, "error": "sender_stalled"})
+                    else:
+                        self.repo.defer_job(job["id"], 5)
+                except Exception:
+                    pass
+            self._current_job = None
+            self._last_progress = time.time()
+
+    def _mark_failed(self, job_id: int, outcome: dict) -> None:
+        settings = self.settings()
+        self.repo.mark_failed(
+            job_id,
+            str(outcome.get("error") or "send_failed"),
+            permanent=bool(outcome.get("permanent")),
+            permanent_status=str(outcome.get("status") or "rejected"),
+            max_retries=int(settings["max_retries"]),
+            base=float(settings["retry_base_seconds"]),
+            maximum=float(settings["retry_max_seconds"]),
+            retry_after=outcome.get("retry_after"),
+        )
+
+    def _job_budget(self, job: dict) -> float:
+        """The longest one job may legitimately take (download + send + lookups)."""
+        if job.get("kind") == "text":
+            return WA_TEXT_TIMEOUT + 180.0
+        try:
+            size = json.loads(job.get("payload_json") or "{}").get("size")
+        except (TypeError, ValueError):
+            size = None
+        return media_timeout(size) + wa_file_timeout(size) + 240.0
+
+    async def _whatsapp_live(self) -> bool:
+        """Check the WhatsApp page itself (not only the stored flag) at most once a minute."""
+        wa = self.wa
+        if wa is None or wa.state != "connected":
+            return False
+        if time.time() - self._wa_checked_at < WA_LIVE_CHECK_SECONDS:
+            return True
+        refresh = getattr(wa, "refresh", None)
+        self._wa_checked_at = time.time()
+        if refresh is not None:
+            try:
+                await asyncio.wait_for(refresh(), timeout=60)
+            except Exception as exc:
+                self.repo.health("warning", "whatsapp", f"بررسی زنده واتساپ ناموفق: {type(exc).__name__}")
+                return False
+        return wa.state == "connected"
+
+    async def _wa_call(self, coro, timeout: float, what: str) -> dict:
+        try:
+            return await asyncio.wait_for(coro, timeout=timeout)
+        except (asyncio.TimeoutError, TimeoutError):
+            self._wa_checked_at = 0.0
+            return {"ok": False, "error": f"whatsapp_{what}_timeout"}
 
     def _clean_send_payload(self, job: dict, route: dict, payload: dict) -> dict:
         source = self.repo.get_channel(route["source_channel_id"])
@@ -514,14 +677,14 @@ class Engine:
         dest = self.repo.get_channel(route["dest_channel_id"])
         if dest is None:
             return {"ok": False, "error": "destination_missing", "permanent": True, "status": "rejected"}
-        dest_jid = await self._resolved_whatsapp_jid(dest)
+        dest_jid = await asyncio.wait_for(self._resolved_whatsapp_jid(dest), timeout=90)
         payload = self._clean_send_payload(job, route, json.loads(job["payload_json"]))
         kind = job["kind"]
         if kind == "text":
             text = payload.get("text") or ""
             if not text.strip():
                 return {"ok": False, "error": "empty_text", "permanent": True, "status": "rejected"}
-            return await self.wa.send_text(dest_jid, text)
+            return await self._wa_call(self.wa.send_text(dest_jid, text), WA_TEXT_TIMEOUT, "send")
         if kind not in SUPPORTED_KINDS:
             return {"ok": False, "error": "unsupported_type", "permanent": True, "status": "unsupported"}
         path = self.data_dir / "media" / str(job["id"]) / "part.bin"
@@ -541,7 +704,8 @@ class Engine:
             if getattr(self.wa, "name", "") != "wajs":
                 token = self.media.issue(path)
                 send_payload["url"] = f"http://127.0.0.1:{self.media_server.port}/m/{token}"
-            result = await self.wa.send_file(dest_jid, send_payload)
+            send_timeout = wa_file_timeout(size)
+            result = await self._wa_call(self.wa.send_file(dest_jid, send_payload), send_timeout, "send")
             error = str(result.get("error") or "")
             if (
                 not result.get("ok")
@@ -551,7 +715,7 @@ class Engine:
             ):
                 send_payload["data_base64"] = base64.b64encode(path.read_bytes()).decode("ascii")
                 send_payload["url"] = None
-                result = await self.wa.send_file(dest_jid, send_payload)
+                result = await self._wa_call(self.wa.send_file(dest_jid, send_payload), send_timeout, "send")
             return result
         except ProtectedContent:
             return {"ok": False, "error": "protected_noforwards", "permanent": True, "status": "rejected"}
@@ -567,10 +731,13 @@ class Engine:
         if platform == "telegram":
             if self.tg.state != "connected":
                 raise TelegramOffline()
-            await self.tg.download(locator, dest)
+            await self.tg.download(locator, dest, size=payload.get("size"))
             return
         if platform == "whatsapp":
-            await self.wa.download(str(locator.get("message_id") or job["source_message_id"]), dest)
+            await asyncio.wait_for(
+                self.wa.download(str(locator.get("message_id") or job["source_message_id"]), dest),
+                timeout=media_timeout(payload.get("size")),
+            )
             return
         raise RuntimeError("unknown media source")
 
@@ -599,19 +766,207 @@ class Engine:
         too_heavy = rss["total_kb"] / 1024 >= float(settings["memory_restart_mb"])
         if not too_long and not too_heavy:
             return
+        if not too_heavy and self.repo.backlog()["pending"] > 0:
+            return  # an idle restart waits until the queue is empty
         reason = "حافظه" if too_heavy else "زمان بیکاری"
         self.repo.health("info", "browser", f"ری‌استارت مرورگر به‌خاطر {reason}")
         await self.wa.restart()
 
+    # -- guardian: recovery + stall watchdog -----------------------------------
+    def _needs_telegram_poll(self) -> bool:
+        try:
+            return any(c["platform"] == "telegram" for c in self.repo.source_channels_for_routes())
+        except Exception:
+            return False
+
+    def poll_stall_after(self) -> float:
+        return max(POLL_STALL_MIN_SECONDS, 10.0 * float(self.settings()["poll_interval_seconds"]))
+
+    def health_report(self) -> dict:
+        """Is work actually flowing? Not just "is a socket open"."""
+        now = time.time()
+        problems: list[dict] = []
+        tg_state = self.tg.state
+        poll_age = None
+        if self._needs_telegram_poll() and tg_state in {"connected", "reconnecting", "error"}:
+            poll_age = now - max(self.tg.last_poll_ok, self.started_at)
+            if poll_age > self.poll_stall_after():
+                problems.append({"code": "poll_stalled", "seconds": int(poll_age), "telegram": tg_state})
+        backlog = self.repo.backlog()
+        wa_state = self.wa.state if self.wa is not None else "stopped"
+        if wa_state == "connected":
+            self._wa_down_since = None
+        elif self._wa_down_since is None:
+            self._wa_down_since = now
+        if wa_state != "connected" and backlog["pending"] and now - (self._wa_down_since or now) > WA_DOWN_BANNER_SECONDS:
+            problems.append({"code": "whatsapp_down", "pending": backlog["pending"], "whatsapp": wa_state})
+        current = self._current_job
+        idle_for = now - self._last_progress
+        if (
+            wa_state == "connected"
+            and backlog["ready"]
+            and idle_for > SEND_STALL_SECONDS
+            and (current is None or now > current["deadline"])
+        ):
+            problems.append({"code": "send_stalled", "seconds": int(idle_for), "pending": backlog["pending"]})
+        return {
+            "ok": not problems,
+            "problems": problems,
+            "last_poll_age_seconds": int(poll_age) if poll_age is not None else None,
+            "backlog": backlog,
+            "sender_idle_seconds": int(idle_for),
+            "current_job": dict(current) if current else None,
+            "telegram_inflight": self.tg.inflight_count(),
+            "tasks": {name: (not task.done()) for name, task in self._named.items()},
+        }
+
+    def banner(self, report: dict | None = None) -> dict | None:
+        tg = self.tg.banner()
+        if tg and tg["kind"] == "revoked":
+            return tg
+        report = report or self.health_report()
+        for problem in report["problems"]:
+            if problem["code"] == "poll_stalled":
+                minutes = max(1, problem["seconds"] // 60)
+                return {
+                    "kind": "stall",
+                    "text": f"هشدار: {minutes} دقیقه است که هیچ پستی از تلگرام خوانده نشده است. برنامه خودکار در حال بازیابی است؛ اگر برطرف نشد، سرویس را ری‌استارت کنید.",
+                    "href": "/health",
+                    "link": "گزارش سلامت",
+                }
+            if problem["code"] == "send_stalled":
+                minutes = max(1, problem["seconds"] // 60)
+                return {
+                    "kind": "stall",
+                    "text": f"هشدار: {problem['pending']} پست در صف است ولی {minutes} دقیقه است که چیزی ارسال نشده. برنامه خودکار در حال بازیابی است.",
+                    "href": "/health",
+                    "link": "گزارش سلامت",
+                }
+            if problem["code"] == "whatsapp_down":
+                return {
+                    "kind": "stall",
+                    "text": f"واتساپ وصل نیست و {problem['pending']} پست در صف ارسال مانده است. اگر QR نمایش داده می‌شود، آن را اسکن کنید.",
+                    "href": "/settings",
+                    "link": "تنظیمات و اتصال",
+                }
+        return tg
+
+    async def _guardian(self) -> None:
+        while not self._stop.is_set():
+            try:
+                await self.guard_once()
+            except asyncio.CancelledError:
+                if self._stop.is_set() or _being_cancelled():
+                    raise
+            except Exception as exc:
+                self.repo.health("error", "watchdog", f"{type(exc).__name__}: {exc}")
+            await self._pause(GUARD_INTERVAL)
+
+    async def guard_once(self) -> None:
+        now = time.time()
+        # 1. sending jobs nobody works on go back to the queue (independent of the poller)
+        current = self._current_job
+        released = self.repo.release_stuck_sending(
+            self.repo.now() - ORPHAN_SENDING_SECONDS, exclude_id=current["id"] if current else None
+        )
+        if released:
+            self.repo.health("warning", "queue", f"{released} ارسال گیرکرده به صف برگشت")
+        # 2. WhatsApp waiting for QR or reconnect: look again (the sender waits meanwhile)
+        if self.wa is not None and self.wa.state in {"qr", "disconnected"}:
+            try:
+                await asyncio.wait_for(self.wa.refresh(), timeout=60)
+            except Exception:
+                pass
+        # 2b. a WhatsApp page that stays broken (not waiting for a QR) gets a fresh browser;
+        #     the idle restart no longer does it while posts are waiting
+        wa = self.wa
+        if (
+            wa is not None
+            and getattr(wa, "name", "") == "wajs"
+            and wa.state in {"disconnected", "error"}
+            and self._wa_down_since is not None
+            and now - self._wa_down_since > WA_BROKEN_RESTART_SECONDS
+            and now - self._wa_restarted_at > WA_RESTART_MIN_GAP
+        ):
+            self._wa_restarted_at = now
+            self.repo.health("warning", "whatsapp", "واتساپ مدتی قطع ماند؛ مرورگر از نو راه‌اندازی شد (پروفایل حفظ می‌شود)")
+            try:
+                await asyncio.wait_for(wa.restart(), timeout=180)
+            except Exception as exc:
+                self.repo.health("error", "whatsapp", f"راه‌اندازی دوباره مرورگر ناموفق: {type(exc).__name__}: {exc}")
+        # 3. a worker that died is started again
+        for name, task in list(self._named.items()):
+            if task.done() and not self._stop.is_set():
+                reason = "cancelled" if task.cancelled() else repr(task.exception())[:200]
+                self.repo.health("error", "watchdog", f"کار پس‌زمینه {name} متوقف شده بود ({reason})؛ دوباره راه‌اندازی شد")
+                self._spawn(name)
+        # 4. stall watchdog: "connected" but nothing moves
+        report = self.health_report()
+        codes = {problem["code"]: problem for problem in report["problems"]}
+        stall_after = self.poll_stall_after()
+        poll = codes.get("poll_stalled")
+        # (a client that has just been rebuilt gets two minutes to answer first)
+        settled = time.time() - float(getattr(self.tg, "_connected_at", 0) or 0) > 120
+        if poll and self.tg.state == "connected" and settled:
+            if self._poll_recovery_at is None:
+                self._poll_recovery_at = now
+                self.repo.health("error", "watchdog", f"{poll['seconds'] // 60} دقیقه پستی از تلگرام خوانده نشده؛ پایش و اتصال تلگرام از نو راه‌اندازی شد")
+                await self.tg.abort_inflight()
+                await self._restart_task("poller", "watchdog")
+            elif now - self._poll_recovery_at > stall_after:
+                await self._self_restart("پایش تلگرام بعد از بازیابی هم راه نیفتاد")
+        elif not poll:
+            self._poll_recovery_at = None
+        send = codes.get("send_stalled")
+        if send:
+            if self._send_recovery_at is None:
+                self._send_recovery_at = now
+                self.repo.health("error", "watchdog", f"{send['seconds'] // 60} دقیقه چیزی ارسال نشده با اینکه {send['pending']} پست در صف است؛ ارسال‌کننده از نو راه‌اندازی شد")
+                await self._restart_task("sender", "watchdog")
+            elif now - self._send_recovery_at > SEND_STALL_SECONDS:
+                await self._self_restart("ارسال بعد از بازیابی هم راه نیفتاد")
+        else:
+            self._send_recovery_at = None
+
+    async def _self_restart(self, reason: str) -> None:
+        """Last resort: exit so systemd (Restart=always) starts a clean process."""
+        if self._exit_task is not None:
+            return
+        now = time.time()
+        last = 0.0
+        try:
+            last = float(json.loads(self.self_restart_marker.read_text()).get("at") or 0)
+        except (OSError, ValueError, TypeError, AttributeError):
+            last = 0.0
+        if now - last < SELF_RESTART_MIN_GAP:
+            self.repo.health("error", "watchdog", f"{reason}؛ ری‌استارت خودکار اخیراً انجام شده، سرویس را دستی ری‌استارت کنید")
+            return
+        try:
+            self.self_restart_marker.write_text(json.dumps({"at": now, "reason": reason}, ensure_ascii=False))
+        except OSError:
+            pass
+        self.repo.health("error", "watchdog", f"{reason}؛ برنامه خودش را ری‌استارت می‌کند")
+        self._exit_task = asyncio.get_running_loop().create_task(self._exit_for_restart())
+
+    async def _exit_for_restart(self) -> None:
+        try:
+            await asyncio.wait_for(self.stop(), timeout=60)
+        except BaseException:
+            pass
+        finally:
+            self._exit(75)
+
     def status(self) -> dict:
         rss = rss_report()
+        report = self.health_report()
         wa_state = self.wa.state if self.wa is not None else "stopped"
         wa_detail = self.wa.detail if self.wa is not None else ""
         return {
             "telegram": self.tg.state,
             "telegram_detail": self.tg.detail,
             "telegram_connection": self.tg.connection_info(),
-            "banner": self.tg.banner(),
+            "banner": self.banner(report),
+            "health": report,
             "telegram_phone": self.tg.phone_masked,
             "telegram_ipv6": bool(self.settings().get("telegram_use_ipv6")),
             "whatsapp": wa_state,
@@ -623,6 +978,12 @@ class Engine:
             "rss_total_mb": round(rss["total_kb"] / 1024, 1),
             "uptime_seconds": int(time.time() - self.started_at),
         }
+
+
+def _being_cancelled() -> bool:
+    """True when the current task itself was asked to stop (not a cancelled inner request)."""
+    task = asyncio.current_task()
+    return bool(task is not None and task.cancelling())
 
 
 def _is_new(post: NormalizedPost, channel: dict) -> bool:

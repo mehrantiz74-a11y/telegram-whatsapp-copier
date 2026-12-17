@@ -7,6 +7,7 @@ catch-up that holds the API lock cannot deadlock on an incoming update.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from pathlib import Path
 
@@ -45,12 +46,41 @@ def _client_connected(client) -> bool:
         return False
 
 
+# Every Telegram call has a deadline. Telethon can wait forever on a request
+# whose connection silently died, and one such call used to freeze polling.
+CALL_TIMEOUT = 60.0  # one RPC or a short iteration (resolve, latest, get_messages)
+CATCHUP_TIMEOUT = 120.0  # one catch-up pass of a channel
+LIST_TIMEOUT = 180.0  # dialogs, backfill
+LOCK_TIMEOUT = 45.0  # waiting for another call to finish before giving up quietly
+MEDIA_MIN_SECONDS = 90.0
+MEDIA_BYTES_PER_SECOND = 48 * 1024  # a slow but alive link
+MEDIA_MAX_SECONDS = 1800.0
+
+
+def media_timeout(size: int | None) -> float:
+    """Deadline for one media download, sized by the file (unknown size gets the floor plus 10 MB)."""
+    size = int(size) if size else 10 * 1024 * 1024
+    return min(MEDIA_MAX_SECONDS, MEDIA_MIN_SECONDS + size / MEDIA_BYTES_PER_SECOND)
+
+
 class ProtectedContent(Exception):
     pass
 
 
 class TelegramOffline(RuntimeError):
     """Telegram is reconnecting or needs a login; the job should wait, not fail."""
+
+
+class TelegramBusy(TelegramOffline):
+    """Another Telegram call held the API lock for too long; try again later."""
+
+
+class TelegramCallAborted(ConnectionError):
+    """The in-flight call was cancelled because the connection was rebuilt or closed."""
+
+
+class TelegramTimeout(TimeoutError):
+    """A Telegram call did not finish before its deadline and was cancelled."""
 
 
 class RetryLater(Exception):
@@ -94,6 +124,82 @@ class TelegramLink:
         self._next_try_at = 0.0
         self._retry_delay = 0.0
         self._last_error = ""
+        self._inflight: set[asyncio.Task] = set()
+        self._lock_holder: str = ""
+        self._lock_since: float = 0.0
+        self._rebuilding = False
+        self.calls_timed_out = 0
+        self.calls_aborted = 0
+
+    # -- bounded calls ---------------------------------------------------------
+    async def _run(self, coro, timeout: float, what: str):
+        """Run coro as a tracked task with a hard deadline.
+
+        * Never waits longer than the timeout (+5 s to let the task unwind).
+        * abort_inflight can cancel it cleanly; the caller then gets
+          TelegramCallAborted instead of a silent CancelledError (Telethon also
+          cancels pending requests when its client disconnects; that used to
+          kill the poller task without a trace).
+        * A cancellation of the caller itself is still propagated as is.
+        """
+        task = asyncio.ensure_future(coro)
+        task.add_done_callback(_consume_result)
+        self._inflight.add(task)
+        try:
+            try:
+                done, _ = await asyncio.wait({task}, timeout=timeout)
+            except asyncio.CancelledError:
+                task.cancel()
+                raise
+            if not done:
+                task.cancel()
+                await asyncio.wait({task}, timeout=5)
+                self.calls_timed_out += 1
+                raise TelegramTimeout(f"{what}: no answer from Telegram in {int(timeout)}s")
+            try:
+                return task.result()
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise
+                self.calls_aborted += 1
+                raise TelegramCallAborted(f"{what}: call cancelled (connection was rebuilt)") from None
+        finally:
+            self._inflight.discard(task)
+
+    async def abort_inflight(self, wait: float = 10.0) -> int:
+        """Cancel every tracked Telegram call and wait (bounded) for them to unwind."""
+        tasks = [task for task in self._inflight if not task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks, timeout=wait)
+        return len(tasks)
+
+    def inflight_count(self) -> int:
+        return sum(1 for task in self._inflight if not task.done())
+
+    @contextlib.asynccontextmanager
+    async def _locked(self, what: str, timeout: float | None = None, force: bool = False):
+        """The API lock, but never an endless wait: raise TelegramBusy instead.
+
+        While the supervisor rebuilds the client no new call may start (it would
+        grab the lock first and delay the rebuild); callers get TelegramBusy at once."""
+        if self._rebuilding and not force:
+            raise TelegramBusy("اتصال تلگرام در حال بازسازی است")
+        limit = LOCK_TIMEOUT if timeout is None else timeout
+        try:
+            await asyncio.wait_for(self._api_lock.acquire(), timeout=limit)
+        except (asyncio.TimeoutError, TimeoutError):
+            raise TelegramBusy(f"تلگرام مشغول است ({self._lock_holder or 'نامشخص'})") from None
+        self._lock_holder = what
+        self._lock_since = self._clock()
+        try:
+            yield
+        finally:
+            self._lock_holder = ""
+            self._lock_since = 0.0
+            self._api_lock.release()
 
     # -- state ---------------------------------------------------------------
     @property
@@ -176,7 +282,8 @@ class TelegramLink:
         self._creds = (int(api_id), api_hash, proxy_url)
         self._opening = True
         try:
-            async with self._api_lock:
+            await self.abort_inflight()
+            async with self._locked("open", timeout=120, force=True):
                 await self._close_unlocked()
                 self._id_cache.clear()
                 self._entity_cache.clear()
@@ -186,7 +293,7 @@ class TelegramLink:
                 self._bind_events()
                 self._reset_retry()
                 try:
-                    await self._client.connect()
+                    await asyncio.wait_for(self._client.connect(), timeout=90)
                 except Exception as exc:
                     # The supervisor keeps retrying; the session itself is untouched.
                     self.state = "error"
@@ -194,7 +301,7 @@ class TelegramLink:
                     self._last_error = type(exc).__name__
                     return
                 try:
-                    authorized = await self._client.is_user_authorized()
+                    authorized = await asyncio.wait_for(self._client.is_user_authorized(), timeout=45)
                 except Exception as exc:
                     self.state = "error"
                     self.detail = f"telegram_auth_check_failed: {exc}"
@@ -210,7 +317,11 @@ class TelegramLink:
             self._opening = False
 
     async def close(self) -> None:
-        async with self._api_lock:
+        await self.abort_inflight(wait=5)
+        try:
+            async with self._locked("close", timeout=20):
+                await self._close_unlocked()
+        except TelegramBusy:
             await self._close_unlocked()
 
     async def _close_unlocked(self) -> None:
@@ -218,7 +329,7 @@ class TelegramLink:
         self._client = None
         if client is not None:
             try:
-                await client.disconnect()
+                await asyncio.wait_for(client.disconnect(), timeout=20)
             except Exception:
                 pass
 
@@ -318,7 +429,8 @@ class TelegramLink:
             if needs_poll() and now - baseline > stale_after:
                 if report:
                     report("warning", f"تلگرام {int(now - baseline)} ثانیه جواب نداده است؛ اتصال از نو ساخته می‌شود")
-                await self._drop_client(client)
+                # The client is rebuilt by _try_reconnect, under the API lock and
+                # only after every in-flight call was cancelled cleanly.
                 self._down_since = now
                 self._attempts = 0
                 self._next_try_at = now
@@ -341,6 +453,28 @@ class TelegramLink:
             pass
 
     async def _try_reconnect(self, report, backoff_base: float, backoff_cap: float) -> None:
+        # Never swap the client under a running call: stop new calls, cancel the
+        # running ones, then take the lock.
+        self._rebuilding = True
+        try:
+            await self.abort_inflight()
+            try:
+                await asyncio.wait_for(self._api_lock.acquire(), timeout=30)
+            except (asyncio.TimeoutError, TimeoutError):
+                self._next_try_at = self._clock() + 10
+                if report:
+                    report("warning", f"بازسازی اتصال تلگرام عقب افتاد؛ یک فراخوانی هنوز تمام نشده ({self._lock_holder or 'نامشخص'})")
+                return
+            self._lock_holder = "reconnect"
+            try:
+                await self._try_reconnect_locked(report, backoff_base, backoff_cap)
+            finally:
+                self._lock_holder = ""
+                self._api_lock.release()
+        finally:
+            self._rebuilding = False
+
+    async def _try_reconnect_locked(self, report, backoff_base: float, backoff_cap: float) -> None:
         old = self._client
         assert self._creds is not None
         api_id, api_hash, proxy_url = self._creds
@@ -390,8 +524,8 @@ class TelegramLink:
     async def request_code(self, phone: str) -> None:
         if self._client is None:
             raise RuntimeError("تلگرام پیکربندی نشده است")
-        async with self._api_lock:
-            sent = await self._client.send_code_request(phone)
+        async with self._locked("send_code"):
+            sent = await self._run(self._client.send_code_request(phone), CALL_TIMEOUT, "send_code")
         self._phone = phone
         self._hash = sent.phone_code_hash
         self.phone_masked = _mask_phone(phone)
@@ -404,8 +538,10 @@ class TelegramLink:
         if self._client is None or not self._hash:
             raise RuntimeError("اول درخواست کد بدهید")
         try:
-            async with self._api_lock:
-                await self._client.sign_in(self._phone, code.strip(), phone_code_hash=self._hash)
+            async with self._locked("sign_in"):
+                await self._run(
+                    self._client.sign_in(self._phone, code.strip(), phone_code_hash=self._hash), CALL_TIMEOUT, "sign_in"
+                )
         except SessionPasswordNeededError:
             self.state = "password_required"
             self.detail = "رمز دو مرحله‌ای لازم است"
@@ -418,8 +554,8 @@ class TelegramLink:
     async def sign_in_password(self, password: str) -> None:
         if self._client is None:
             raise RuntimeError("تلگرام پیکربندی نشده است")
-        async with self._api_lock:
-            await self._client.sign_in(password=password)
+        async with self._locked("sign_in"):
+            await self._run(self._client.sign_in(password=password), CALL_TIMEOUT, "sign_in")
         self.state = "connected"
         self.detail = ""
 
@@ -427,9 +563,9 @@ class TelegramLink:
         if self._client is None:
             self.state = "unconfigured"
             return
-        async with self._api_lock:
+        async with self._locked("logout"):
             try:
-                await self._client.log_out()
+                await self._run(self._client.log_out(), CALL_TIMEOUT, "logout")
             except Exception:
                 await self._close_unlocked()
         self.state = "needs_login"
@@ -445,8 +581,10 @@ class TelegramLink:
         if self.state != "connected" or self._client is None:
             raise TelegramOffline("تلگرام متصل نیست")
         found = []
-        async with self._api_lock:
-            async for dialog in self._client.iter_dialogs():
+        client = self._client
+
+        async def collect():
+            async for dialog in client.iter_dialogs():
                 entity = dialog.entity
                 if not isinstance(entity, Channel) or not entity.broadcast:
                     continue
@@ -463,13 +601,16 @@ class TelegramLink:
                         "protected": bool(getattr(entity, "noforwards", False)),
                     }
                 )
+
+        async with self._locked("list_channels"):
+            await self._run(collect(), LIST_TIMEOUT, "list_channels")
         return found
 
 
     async def resolve_entity(self, external_id: str) -> dict:
         if self._client is None or self.state != "connected":
             raise TelegramOffline("تلگرام متصل نیست")
-        async with self._api_lock:
+        async with self._locked("resolve"):
             return await self._resolve_unlocked(external_id)
 
     async def _resolve_unlocked(self, external_id: str) -> dict:
@@ -498,11 +639,13 @@ class TelegramLink:
         else:
             lookup = ref.value
         try:
-            entity = await self._client.get_entity(lookup)
+            entity = await self._run(self._client.get_entity(lookup), CALL_TIMEOUT, "get_entity")
         except (PeerIdInvalidError, ValueError, TypeError):
             if ref.kind == "id" and not ref.value.startswith("-100") and ref.value.lstrip("-").isdigit():
                 try:
-                    entity = await self._client.get_entity(int(f"-100{ref.value.lstrip('-')}"))
+                    entity = await self._run(
+                        self._client.get_entity(int(f"-100{ref.value.lstrip('-')}")), CALL_TIMEOUT, "get_entity"
+                    )
                 except Exception as exc:
                     raise RuntimeError("کانال تلگرام پیدا نشد، خصوصی است، یا شناسه نامعتبر است.") from exc
             else:
@@ -529,13 +672,18 @@ class TelegramLink:
     async def latest(self, external_id: str) -> dict | None:
         if self._client is None or self.state != "connected":
             raise TelegramOffline("تلگرام متصل نیست")
-        async with self._api_lock:
-            entity = await self._entity_unlocked(external_id)
-            async for message in self._client.iter_messages(entity, limit=1):
+        client = self._client
+
+        async def newest(entity):
+            async for message in client.iter_messages(entity, limit=1):
                 if message.action or not message.id:
                     continue
                 return {"message_id": str(message.id), "timestamp": _ts(message)}
-        return None
+            return None
+
+        async with self._locked("latest"):
+            entity = await self._entity_unlocked(external_id)
+            return await self._run(newest(entity), CALL_TIMEOUT, "latest")
 
     async def catchup(self, external_id: str, min_id: int, limit: int = 400) -> list[NormalizedPost]:
         if self._client is None or self.state != "connected":
@@ -544,15 +692,20 @@ class TelegramLink:
         if self._flood_active(key):
             return []
         posts: list[NormalizedPost] = []
+        client = self._client
+
+        async def collect(entity):
+            async for message in client.iter_messages(entity, min_id=min_id, reverse=True):
+                post = normalize_message(message, group_id=_group(message))
+                if post:
+                    posts.append(post)
+                if len(posts) >= limit:
+                    break
+
         try:
-            async with self._api_lock:
+            async with self._locked("catchup"):
                 entity = await self._entity_unlocked(external_id)
-                async for message in self._client.iter_messages(entity, min_id=min_id, reverse=True):
-                    post = normalize_message(message, group_id=_group(message))
-                    if post:
-                        posts.append(post)
-                    if len(posts) >= limit:
-                        break
+                await self._run(collect(entity), CATCHUP_TIMEOUT, "catchup")
         except Exception as exc:
             self._remember_flood(key, exc)
             raise
@@ -562,32 +715,46 @@ class TelegramLink:
         if self._client is None or self.state != "connected":
             raise TelegramOffline("تلگرام متصل نیست")
         posts: list[NormalizedPost] = []
-        async with self._api_lock:
-            entity = await self._entity_unlocked(external_id)
-            scanned = 0
-            async for message in self._client.iter_messages(entity, limit=max(limit * 3, limit)):
-                scanned += 1
+        client = self._client
+
+        async def collect(entity):
+            async for message in client.iter_messages(entity, limit=max(limit * 3, limit)):
                 post = normalize_message(message, group_id=_group(message))
                 if post:
                     posts.append(post)
                 if len(posts) >= limit:
                     break
+
+        async with self._locked("fetch_recent"):
+            entity = await self._entity_unlocked(external_id)
+            await self._run(collect(entity), LIST_TIMEOUT, "fetch_recent")
         posts.reverse()
         reason = "short_channel" if len(posts) < limit else None
         return posts, reason
 
-    async def download(self, locator: dict, dest: Path) -> None:
+    async def download(self, locator: dict, dest: Path, size: int | None = None) -> None:
+        """Download one media part.
+
+        The API lock is held only for the short metadata lookup. The transfer
+        itself runs outside the lock with a deadline sized by the file, so a slow
+        or dead media connection can neither block polling nor hang forever.
+        """
         if self._client is None or self.state != "connected":
             raise TelegramOffline("تلگرام متصل نیست")
         dest.parent.mkdir(parents=True, exist_ok=True)
-        async with self._api_lock:
+        async with self._locked("download_lookup"):
+            client = self._client
             entity = await self._entity_unlocked(str(locator["channel_id"]))
-            message = await self._client.get_messages(entity, ids=int(locator["message_id"]))
-            if message is None:
-                raise RuntimeError("message_not_found")
-            if getattr(message, "noforwards", False) or getattr(entity, "noforwards", False):
-                raise ProtectedContent("protected_noforwards")
-            written = await self._client.download_media(message, file=str(dest))
+            message = await self._run(
+                client.get_messages(entity, ids=int(locator["message_id"])), CALL_TIMEOUT, "get_messages"
+            )
+        if message is None:
+            raise RuntimeError("message_not_found")
+        if getattr(message, "noforwards", False) or getattr(entity, "noforwards", False):
+            raise ProtectedContent("protected_noforwards")
+        if not size:
+            size = getattr(getattr(message, "file", None), "size", None)
+        written = await self._run(client.download_media(message, file=str(dest)), media_timeout(size), "download")
         if not written:
             raise RuntimeError("telegram_download_empty")
 
@@ -605,6 +772,12 @@ class TelegramLink:
 
         self._flood_until[key] = time.time() + seconds
         raise RetryLater(seconds, f"FloodWait {int(seconds)}s") from exc
+
+
+def _consume_result(task: asyncio.Task) -> None:
+    """Retrieve the outcome of an abandoned call so asyncio does not log it as lost."""
+    if not task.cancelled():
+        task.exception()
 
 
 def _telethon_proxy(url: str):

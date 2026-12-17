@@ -45,7 +45,8 @@ def install(app: FastAPI) -> None:
     router = APIRouter()
 
     @router.get("/healthz")
-    def healthz() -> dict:
+    def healthz():
+        """ok=false (HTTP 503) when work stopped flowing, not only when a socket is down."""
         engine = app.state.engine
         body = {"ok": True}
         if engine is not None:
@@ -53,6 +54,17 @@ def install(app: FastAPI) -> None:
             if engine.tg.state not in {"connected", "unconfigured"}:
                 body["telegram_down_seconds"] = engine.tg.connection_info()["down_seconds"]
             body["whatsapp"] = engine.wa.state if engine.wa is not None else "stopped"
+            report_fn = getattr(engine, "health_report", None)
+            if report_fn is not None:
+                report = report_fn()
+                body["ok"] = bool(report["ok"])
+                body["problems"] = [problem["code"] for problem in report["problems"]]
+                body["last_poll_age_seconds"] = report["last_poll_age_seconds"]
+                body["backlog"] = report["backlog"]["pending"]
+                body["sender_idle_seconds"] = report["sender_idle_seconds"]
+                if not body["ok"]:
+                    body["banner"] = engine.banner(report)["text"] if engine.banner(report) else ""
+                    return JSONResponse(body, status_code=503)
         return body
 
     @router.get("/login", response_class=HTMLResponse)
@@ -589,7 +601,9 @@ def _labels() -> dict:
 def _ctx(request: Request, **extra):
     flash = unquote(request.state.flash) if request.state.flash else ""
     engine = getattr(request.app.state, "engine", None)
-    banner = engine.tg.banner() if engine is not None else None
+    banner = None
+    if engine is not None:
+        banner = engine.banner() if hasattr(engine, "banner") else engine.tg.banner()
     return {"csrf": request.state.csrf, "flash": flash, "version": "1.0.0", "banner": banner, **extra}
 
 

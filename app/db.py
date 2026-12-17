@@ -865,13 +865,35 @@ class Repository:
             )
             return cur.rowcount == 1
 
-    def release_stuck_sending(self, older_than: float) -> int:
+    def release_stuck_sending(self, older_than: float, exclude_id: int | None = None) -> int:
+        """Put orphaned sending jobs back in the queue (keeps their retries).
+
+        exclude_id is the job the sender is working on right now."""
         with self._tx() as conn:
             cur = conn.execute(
-                "UPDATE jobs SET status='queued', updated_at=? WHERE status='sending' AND updated_at < ?",
-                (self.now(), older_than),
+                """UPDATE jobs SET status='queued', updated_at=?
+                   WHERE status='sending' AND updated_at < ? AND id != ?""",
+                (self.now(), older_than, int(exclude_id) if exclude_id is not None else -1),
             )
             return int(cur.rowcount)
+
+    def backlog(self) -> dict:
+        """What is waiting on enabled routes: ready heads the sender could claim now,
+        everything pending, and since when the oldest pending job has been waiting."""
+        now = self.now()
+        with self._tx() as conn:
+            routes = conn.execute("SELECT id FROM routes WHERE enabled=1 AND deleted=0").fetchall()
+            ready = sum(1 for route in routes if _head_ready(conn, int(route["id"]), now) is not None)
+            row = conn.execute(
+                """SELECT COUNT(*) AS n, MIN(j.created_at) AS oldest FROM jobs j
+                   JOIN routes r ON r.id = j.route_id
+                   WHERE r.enabled=1 AND r.deleted=0 AND j.status IN ('queued','retry','sending')"""
+            ).fetchone()
+        return {
+            "ready": int(ready),
+            "pending": int(row["n"] or 0),
+            "oldest_pending_at": float(row["oldest"]) if row["oldest"] is not None else None,
+        }
 
     def has_sending(self) -> bool:
         with self._tx() as conn:
