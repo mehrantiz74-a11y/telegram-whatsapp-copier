@@ -151,7 +151,7 @@
           authenticated = false;
         }
         if (!authenticated && document.querySelector("#pane-side")) authenticated = true;
-        return { ok: true, authenticated: authenticated, hasWpp: !!window.WPP };
+        return { ok: true, authenticated: authenticated, hasWpp: !!window.WPP, wppReady: !!(window.WPP && WPP.isReady) };
       }
       if (method === "qr") {
         let dataUrl = null;

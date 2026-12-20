@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import shutil
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -29,6 +30,58 @@ WA_HOST_SUFFIXES = (
     "fbcdn.net",
     "fbsbx.com",
 )
+
+
+# Chromium caches that are safe to drop: they are rebuilt on the next load.
+# Login/session data (IndexedDB, Local Storage, Cookies, Session Storage,
+# Preferences, Web Storage, Service Worker registrations/Database, ...) is never touched.
+SAFE_PROFILE_CACHE_DIRS = (
+    "Default/Cache",
+    "Default/Code Cache",
+    "Default/GPUCache",
+    "Default/Service Worker/CacheStorage",
+    "Default/Service Worker/ScriptCache",
+    "Default/GrShaderCache",
+    "Default/ShaderCache",
+    "Default/DawnCache",
+    "Default/DawnGraphiteCache",
+    "Default/DawnWebGPUCache",
+    "GrShaderCache",
+    "ShaderCache",
+    "GraphiteDawnCache",
+)
+
+
+def prune_profile_caches(profile_dir: Path) -> int:
+    """Delete only rebuildable Chromium caches inside the profile. Returns bytes freed.
+
+    Must only run while the browser is not using the profile.
+    """
+    profile_dir = Path(profile_dir)
+    if not profile_dir.is_dir():
+        return 0
+    base = profile_dir.resolve()
+    freed = 0
+    for rel in SAFE_PROFILE_CACHE_DIRS:
+        target = profile_dir / rel
+        if target.is_symlink() or not target.is_dir():
+            continue
+        try:
+            resolved = target.resolve()
+            resolved.relative_to(base)
+        except (OSError, ValueError):
+            continue
+        size = 0
+        for item in resolved.rglob("*"):
+            try:
+                if item.is_file() and not item.is_symlink():
+                    size += item.stat().st_size
+            except OSError:
+                continue
+        shutil.rmtree(resolved, ignore_errors=True)
+        if not resolved.exists():
+            freed += size
+    return freed
 
 
 def _host_allowed(url: str) -> bool:
@@ -104,6 +157,11 @@ class WaJsAdapter:
             self.detail = "wa-js bundle is missing from third_party/wppconnect-wa.js"
             return
         self.profile_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            # the browser is not running here (no context), so the caches are free to drop
+            prune_profile_caches(self.profile_dir)
+        except Exception:
+            pass
         args = list(chromium_args())
         if self.no_sandbox:
             args.append("--no-sandbox")
@@ -151,12 +209,13 @@ class WaJsAdapter:
             return
         await self._inject()
         self._started = time.time()
-        for _ in range(30):
+        deadline = time.monotonic() + 120
+        while True:
             await self._refresh_state()
-            if self.state in {"qr", "connected"}:
+            if self.state in {"qr", "connected"} or time.monotonic() >= deadline:
                 break
             await asyncio.sleep(1)
-        if self.state not in {"qr", "connected"} and self._page is not None:
+        if self.state not in {"qr", "connected"} and self._page is not None and not self.detail.startswith("wa-js"):
             try:
                 title = await self._page.title()
                 url = self._page.url
@@ -217,10 +276,15 @@ class WaJsAdapter:
             return
         auth = await self._call_unlocked("auth", {})
         if auth.get("authenticated"):
-            self.state = "connected"
-            self.detail = ""
             self.qr_png = None
-            await self._call_unlocked("installEvents", {})
+            # Logged in is not enough: sends need wa-js itself to be ready.
+            install_res = await self._call_unlocked("installEvents", {})
+            if install_res.get("ok"):
+                self.state = "connected"
+                self.detail = ""
+            else:
+                self.state = "disconnected"
+                self.detail = str(install_res.get("error") or "wa-js not ready")
             return
         qr = await self._call_unlocked("qr", {})
         data_url = qr.get("dataUrl")

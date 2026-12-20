@@ -60,7 +60,31 @@ SELF_RESTART_MIN_GAP = 1800.0  # never self-restart more often than this
 WA_BROKEN_RESTART_SECONDS = 600.0  # a disconnected (not QR) WhatsApp page this long gets a fresh browser
 WA_RESTART_MIN_GAP = 900.0
 WA_TEXT_TIMEOUT = 120.0
-WA_NOT_READY_ERRORS = {"whatsapp_not_connected", "browser_not_running", "bridge_missing"}
+WA_NOT_READY_ERRORS = {
+    "whatsapp_not_connected",
+    "browser_not_running",
+    "bridge_missing",
+    "wa-js ready timeout",
+    "wa-js is not loaded",
+}
+# errors that mean the page is logged in but wa-js itself is broken: a fresh browser fixes it
+WAJS_BROKEN_ERRORS = ("wa-js ready timeout", "wa-js is not loaded", "bridge_missing")
+WAJS_BROKEN_RESTART_STREAK = 3  # this many in a row restart the browser without waiting 10 minutes
+
+
+def is_wa_not_ready(error: str) -> bool:
+    """WhatsApp (not the job) is the problem: defer without using a retry."""
+    error = str(error or "").strip()
+    if not error:
+        return False
+    if error in WA_NOT_READY_ERRORS:
+        return True
+    return any(marker in error for marker in WAJS_BROKEN_ERRORS)
+
+
+def is_wajs_broken(error: str) -> bool:
+    error = str(error or "")
+    return any(marker in error for marker in WAJS_BROKEN_ERRORS)
 
 
 def wa_file_timeout(size: int | None) -> float:
@@ -116,6 +140,7 @@ class Engine:
         self._wa_checked_at = 0.0
         self._wa_down_since: float | None = None
         self._wa_restarted_at = 0.0
+        self._wajs_broken_streak = 0
         self._sender_cancel_reason = ""
         self._poll_recovery_at: float | None = None
         self._send_recovery_at: float | None = None
@@ -557,6 +582,9 @@ class Engine:
                 await asyncio.sleep(min(wait, 180.0))
             if not await self._whatsapp_live():
                 self.repo.defer_job(job["id"], 15)
+                detail = str(getattr(self.wa, "detail", "") or "") if self.wa is not None else ""
+                if is_wajs_broken(detail):
+                    self._note_wa_not_ready(detail)
                 finished = True
                 return
             try:
@@ -579,13 +607,21 @@ class Engine:
                     return
                 outcome = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             error = str(outcome.get("error") or "")
-            if not outcome.get("ok") and error in WA_NOT_READY_ERRORS:
+            if not outcome.get("ok") and is_wa_not_ready(error):
+                # WhatsApp is not ready: the job keeps its retries and the outage is tracked
                 self._wa_checked_at = 0.0
                 self.repo.defer_job(job["id"], 15)
+                self._note_wa_not_ready(error)
                 finished = True
                 return
             if outcome.get("ok") and outcome.get("id"):
                 self.repo.mark_sent(job["id"], str(outcome["id"]))
+                self._wajs_broken_streak = 0
+                self._last_progress = time.time()
+            elif outcome.get("permanent"):
+                # cleanly resolved (unsupported, too large, ...): the queue moved on
+                self._mark_failed(job["id"], outcome)
+                self._last_progress = time.time()
             else:
                 if "timeout" in error.lower():
                     self._wa_checked_at = 0.0
@@ -602,7 +638,22 @@ class Engine:
                 except Exception:
                     pass
             self._current_job = None
-            self._last_progress = time.time()
+
+    def _note_wa_not_ready(self, error: str) -> None:
+        """A send found WhatsApp unusable: stop trusting the "connected" flag."""
+        wa = self.wa
+        if is_wajs_broken(error):
+            self._wajs_broken_streak += 1
+        if wa is not None and wa.state == "connected":
+            wa.state = "disconnected"
+            try:
+                wa.detail = error
+            except Exception:
+                pass
+        if self._wa_down_since is None:
+            self._wa_down_since = time.time()
+        if self._wajs_broken_streak in (1, WAJS_BROKEN_RESTART_STREAK):
+            self.repo.health("warning", "whatsapp", f"واتساپ آماده ارسال نیست ({error})؛ پست در صف می‌ماند")
 
     def _mark_failed(self, job_id: int, outcome: dict) -> None:
         settings = self.settings()
@@ -884,11 +935,14 @@ class Engine:
             wa is not None
             and getattr(wa, "name", "") == "wajs"
             and wa.state in {"disconnected", "error"}
-            and self._wa_down_since is not None
-            and now - self._wa_down_since > WA_BROKEN_RESTART_SECONDS
+            and (
+                (self._wa_down_since is not None and now - self._wa_down_since > WA_BROKEN_RESTART_SECONDS)
+                or self._wajs_broken_streak >= WAJS_BROKEN_RESTART_STREAK
+            )
             and now - self._wa_restarted_at > WA_RESTART_MIN_GAP
         ):
             self._wa_restarted_at = now
+            self._wajs_broken_streak = 0
             self.repo.health("warning", "whatsapp", "واتساپ مدتی قطع ماند؛ مرورگر از نو راه‌اندازی شد (پروفایل حفظ می‌شود)")
             try:
                 await asyncio.wait_for(wa.restart(), timeout=180)
