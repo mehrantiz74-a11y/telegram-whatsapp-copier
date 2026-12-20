@@ -11,6 +11,7 @@ import base64
 import json
 import logging
 import os
+import shutil
 import time
 from pathlib import Path
 
@@ -60,6 +61,7 @@ SELF_RESTART_MIN_GAP = 1800.0  # never self-restart more often than this
 WA_BROKEN_RESTART_SECONDS = 600.0  # a disconnected (not QR) WhatsApp page this long gets a fresh browser
 WA_RESTART_MIN_GAP = 900.0
 WA_TEXT_TIMEOUT = 120.0
+MEDIA_ORPHAN_SECONDS = 7200.0  # temp media left this long (crash, kill) is swept away
 WA_NOT_READY_ERRORS = {
     "whatsapp_not_connected",
     "browser_not_running",
@@ -156,6 +158,9 @@ class Engine:
 
     async def start(self) -> None:
         self.media_server.start()
+        swept = self.sweep_media(0)  # nothing is being sent yet: every temp file is an orphan
+        if swept:
+            self.repo.health("info", "media", f"{swept} فایل/پوشه موقت رسانه پاک شد")
         recovered = self.repo.reset_sending()
         if recovered:
             self.repo.health("warning", "queue", f"{recovered} ارسال ناتمام بعد از ری‌استارت به صف برگشت")
@@ -771,10 +776,33 @@ class Engine:
         except ProtectedContent:
             return {"ok": False, "error": "protected_noforwards", "permanent": True, "status": "rejected"}
         finally:
+            # sent, failed or timed out: the downloaded file never stays on disk
+            _remove_job_media(path)
+
+    def sweep_media(self, max_age: float = MEDIA_ORPHAN_SECONDS) -> int:
+        """Delete temp media (and empty job folders) the sender is not working on."""
+        root = self.data_dir / "media"
+        if not root.is_dir():
+            return 0
+        current = self._current_job
+        busy = str(current["id"]) if current else None
+        cutoff = time.time() - max_age
+        removed = 0
+        for entry in list(root.iterdir()):
+            if busy is not None and entry.name == busy:
+                continue
             try:
-                path.unlink(missing_ok=True)
+                if max_age > 0 and entry.lstat().st_mtime > cutoff:
+                    continue
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+                if not entry.exists():
+                    removed += 1
             except OSError:
-                pass
+                continue
+        return removed
 
     async def _materialize(self, job: dict, payload: dict, dest: Path) -> None:
         locator = payload.get("locator") or {}
@@ -798,6 +826,10 @@ class Engine:
                 await self._maybe_restart_browser()
             except Exception as exc:
                 self.repo.health("error", "browser", str(exc))
+            try:
+                self.sweep_media()
+            except Exception as exc:
+                self.repo.health("warning", "media", f"پاک‌سازی رسانه موقت: {type(exc).__name__}")
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=60)
             except asyncio.TimeoutError:
@@ -1032,6 +1064,17 @@ class Engine:
             "rss_total_mb": round(rss["total_kb"] / 1024, 1),
             "uptime_seconds": int(time.time() - self.started_at),
         }
+
+
+def _remove_job_media(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        path.parent.rmdir()  # only when empty
+    except OSError:
+        pass
 
 
 def _being_cancelled() -> bool:

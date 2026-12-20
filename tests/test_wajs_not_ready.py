@@ -141,3 +141,65 @@ def test_prune_profile_caches_keeps_the_login(tmp_path):
     assert (profile / "Default/Local Storage").is_dir()
     assert (profile / "Default/Cookies").is_file()
     assert prune_profile_caches(tmp_path / "missing") == 0
+
+
+
+class WritingTG(StubTG):
+    async def download(self, locator, dest, size=None):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"x" * 1000)
+
+
+def _media_left(tmp_path):
+    root = tmp_path / "media"
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*")) if root.exists() else []
+
+
+def test_media_is_deleted_after_upload_success_failure_and_timeout(repo, tmp_path, monkeypatch):
+    import app.engine as engine_mod
+
+    engine = make_engine(repo, tmp_path, monkeypatch)
+    engine.tg = WritingTG()
+    job_id = one_job(repo, kind="image")
+    engine.wa = FakeWA()
+    engine._wa_checked_at = time.time()
+    engine.wa.send_result = {"ok": False, "error": "send_unconfirmed: no id"}
+    asyncio.run(engine._sender_step())
+    assert job_row(repo, job_id)["status"] == "retry"
+    assert _media_left(tmp_path) == []  # failed upload: file and job folder gone
+    monkeypatch.setattr(engine_mod, "wa_file_timeout", lambda size: 0.1)
+    engine.wa.send_result = None
+    engine.wa.hang = True
+    with repo._tx() as conn:
+        conn.execute("UPDATE jobs SET next_attempt_at=0 WHERE id=?", (job_id,))
+    engine._next_send_at = 0.0
+    asyncio.run(asyncio.wait_for(engine._sender_step(), timeout=5))
+    assert _media_left(tmp_path) == []  # timed out upload: gone too
+    engine.wa.hang = False
+    with repo._tx() as conn:
+        conn.execute("UPDATE jobs SET next_attempt_at=0 WHERE id=?", (job_id,))
+    engine._next_send_at = 0.0
+    asyncio.run(engine._sender_step())
+    assert job_row(repo, job_id)["status"] == "sent"
+    assert _media_left(tmp_path) == []  # sent: gone
+
+
+def test_orphaned_media_is_swept_but_not_the_job_in_progress(repo, tmp_path, monkeypatch):
+    import os
+
+    engine = make_engine(repo, tmp_path, monkeypatch)
+    root = tmp_path / "media"
+    for name in ("11", "12", "13"):
+        (root / name).mkdir(parents=True)
+        (root / name / "part.bin").write_bytes(b"x")
+    (root / "14").mkdir()  # empty leftover folder
+    old = time.time() - 3 * 3600
+    for name in ("11", "12", "14"):
+        os.utime(root / name, (old, old))
+    engine._current_job = {"id": 12, "started": time.time(), "deadline": time.time() + 60}
+    assert engine.sweep_media() == 2  # 11 and 14: old; 12 busy; 13 recent
+    assert sorted(p.name for p in root.iterdir()) == ["12", "13"]
+    engine._current_job = None
+    assert engine.sweep_media(0) == 2  # startup sweep: everything
+    assert list(root.iterdir()) == []
+
